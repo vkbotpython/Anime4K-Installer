@@ -15,7 +15,7 @@
 
 # 🎬 mpv.net + Anime4K — установщик
 
-<img width="1086" height="908" alt="opzWWtG6ku" src="https://github.com/user-attachments/assets/8a44ffc6-7378-4f61-87af-23e0a18e8166" />
+<img width="1086" height="908" alt="opzWWtG6ku" src="https://github.com/user-attachments/assets/ad0ae0ac-4a63-4bba-a5b7-8f995d101dce" />
 
 Однофайловый установщик на чистом PowerShell (без внешних модулей): ставит mpv.net системно (если он ещё не найден), проверяет и при необходимости добавляет .NET Desktop Runtime, а затем разворачивает GLSL-пресет Anime4K v4.0.1 в конфиг mpv.net. Интерфейс — тёмный WPF с эффектом Mica на Windows 11, поддержкой RU/EN, живым прогрессом и логами. Долгие операции (проверки, скачивание, ожидание установщиков) не блокируют окно.
 
