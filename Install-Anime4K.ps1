@@ -1175,7 +1175,7 @@ $Script:MainXaml = @'
         <Setter.Value>
           <ControlTemplate TargetType="RadioButton">
             <Border x:Name="chip" CornerRadius="8" BorderThickness="1"
-                    BorderBrush="Transparent" Background="Transparent" Padding="9,7">
+                    BorderBrush="#30FFFFFF" Background="#08FFFFFF" Padding="9,7">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="Auto"/>
@@ -1213,6 +1213,8 @@ $Script:MainXaml = @'
                 <Setter TargetName="chip" Property="Background" Value="#14FFFFFF"/>
               </Trigger>
               <Trigger Property="IsChecked" Value="False">
+                <Setter TargetName="chip" Property="Background" Value="#08FFFFFF"/>
+                <Setter TargetName="chip" Property="BorderBrush" Value="#30FFFFFF"/>
                 <Setter TargetName="badge" Property="Background" Value="#12FFFFFF"/>
                 <Setter TargetName="lblSel" Property="Visibility" Value="Collapsed"/>
                 <Setter TargetName="lblUnsel" Property="Visibility" Value="Visible"/>
