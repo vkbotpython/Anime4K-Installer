@@ -26,6 +26,7 @@
 .PARAMETER TargetAppData
   Служебный флаг: исходный %APPDATA% пользователя. Передаётся при перезапуске,
   чтобы пресет Anime4K не уехал в профиль другого администратора при UAC.
+  Принимается только абсолютный локальный путь %APPDATA% текущего пользователя.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1
   powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1 -Silent -Preset Low
@@ -45,10 +46,43 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {}
+$Script:HasHttpClient = $false
+try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop; $Script:HasHttpClient = $true } catch {
+  $Script:HasHttpClient = $false
+}
+
+function ConvertTo-ProcessArgument {
+  param([Parameter(Mandatory)][string]$Value)
+  # Windows command-line quoting: escape embedded quotes and trailing backslashes.
+  $escaped = $Value -replace '(\\*)"', '$1$1\"'
+  $escaped = $escaped -replace '(\\+)$', '$1$1'
+  return '"' + $escaped + '"'
+}
+
+function Resolve-SafeTargetAppData {
+  param([string]$Path)
+  $raw = if ([string]::IsNullOrWhiteSpace($Path)) { $env:APPDATA } else { $Path }
+  if ([string]::IsNullOrWhiteSpace($raw)) { throw 'TargetAppData is empty and %APPDATA% is unavailable.' }
+  if ($raw.IndexOf([char]34) -ge 0) { throw 'Invalid TargetAppData: quotes are not allowed.' }
+  foreach ($ch in $raw.ToCharArray()) {
+    if ([int][char]$ch -lt 32) { throw 'Invalid TargetAppData: control characters are not allowed.' }
+  }
+  if ($raw -match '^\\\\[?]\\') { throw 'Invalid TargetAppData: extended-length paths are not allowed.' }
+  if ($raw -match '^\\\\') { throw 'Invalid TargetAppData: UNC paths are not allowed.' }
+  $full = [System.IO.Path]::GetFullPath($raw)
+  if (-not [System.IO.Path]::IsPathRooted($full)) { throw 'Invalid TargetAppData: path must be absolute.' }
+  $root = [System.IO.Path]::GetPathRoot($full)
+  if ($root -notmatch '^[A-Za-z]:\\$') { throw 'Invalid TargetAppData: only local drive paths are allowed.' }
+  $expectedAppData = if ($env:APPDATA) { [System.IO.Path]::GetFullPath($env:APPDATA).TrimEnd('\') } else { '' }
+  if (-not $expectedAppData) { throw 'APPDATA is unavailable; cannot validate TargetAppData.' }
+  if (-not $full.TrimEnd('\').Equals($expectedAppData, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Invalid TargetAppData: only the current user's APPDATA path is allowed."
+  }
+  return $full
+}
 
 # ---------------------------------------------------------------- Config ---
-$Script:TargetAppData = if ($TargetAppData) { $TargetAppData } else { $env:APPDATA }
+$Script:TargetAppData = Resolve-SafeTargetAppData -Path $TargetAppData
 $Script:Cfg = @{
   MpvPinnedVersion = 'v7.1.2.0'
   MpvPinnedUrl     = 'https://github.com/mpvnet-player/mpv.net/releases/download/v7.1.2.0/mpv.net-v7.1.2.0-setup-x64.exe'
@@ -96,6 +130,7 @@ $Script:AboutCopyTimer = $null
 # Тост-таймер кнопки «Проверить снова» (возвращает подпись после «✓ Обновлено»)
 $Script:RecheckTimer = $null
 $Script:RecheckText = $null
+$Script:BtnRecheck = $null
 # Иконка приложения: DrawingImage собирается один раз и раздаётся всем окнам
 $Script:AppIcon = $null
 # Кэши детекта: не сканируем реестр/диск заново при каждой смене языка
@@ -264,6 +299,26 @@ function Get-SelfPath {
   try { return (Resolve-Path -LiteralPath $Script:SelfPath -ErrorAction Stop).Path } catch { return $null }
 }
 
+function Get-SelfProcessArguments {
+  param(
+    [Parameter(Mandatory)][string]$ScriptPath,
+    [ValidateSet('Low','High')][string]$Preset = 'High',
+    [switch]$Elevated
+  )
+  $safePath = [System.IO.Path]::GetFullPath($ScriptPath)
+  $safeAppData = Resolve-SafeTargetAppData -Path $Script:TargetAppData
+  $parts = @(
+    '-NoProfile'
+    '-ExecutionPolicy', 'Bypass'
+    '-STA'
+    '-File', (ConvertTo-ProcessArgument $safePath)
+    '-Preset', $Preset
+    '-TargetAppData', (ConvertTo-ProcessArgument $safeAppData)
+  )
+  if ($Elevated) { $parts += '-Elevated' }
+  return ($parts -join ' ')
+}
+
 function Restart-Self {
   param(
     [ValidateSet('Low','High')][string]$Preset = 'High',
@@ -272,23 +327,24 @@ function Restart-Self {
   $me = Get-SelfPath
   # Без файла на диске перезапуск невозможен (запуск вида irm ... | iex)
   if (-not $me) { throw (T NoSelfPath) }
-  # Передаём исходный профиль: elevated-процесс под другой учёткой иначе
-  # получит чужой %APPDATA% и развернёт пресет не тому пользователю.
-  $common = '-NoProfile -ExecutionPolicy Bypass -STA -File "{0}" -Preset {1} -TargetAppData "{2}"' -f $me, $Preset, $Script:TargetAppData
+  $common = Get-SelfProcessArguments -ScriptPath $me -Preset $Preset
   if ($Elevated) {
+    $commonElevated = Get-SelfProcessArguments -ScriptPath $me -Preset $Preset -Elevated
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName        = 'powershell.exe'
     # -WindowStyle Hidden: у elevated-процесса своя консоль, без флага она остаётся окном.
     # -Elevated: помечаем нового себя, чтобы при отказе UAC не уйти в цепочку перезапусков
-    $psi.Arguments       = '-WindowStyle Hidden ' + $common + ' -Elevated'
+    $psi.Arguments       = '-WindowStyle Hidden ' + $commonElevated
     # Verb=runas работает только с UseShellExecute=$true (в .NET 5+ по умолчанию false)
     $psi.UseShellExecute = $true
     $psi.WindowStyle     = [Diagnostics.ProcessWindowStyle]::Hidden
     $psi.Verb            = 'runas'
+    Write-Log "Restarting elevated (validated args)." 'INFO'
     return [Diagnostics.Process]::Start($psi)
   }
   # Без повышения наследуем текущую консоль (нового окна не появляется вообще),
   # но не блокируем её, как делал прежний вызов через & powershell.exe
+  Write-Log "Restarting (validated args)." 'INFO'
   return Start-Process -FilePath 'powershell.exe' -ArgumentList $common -NoNewWindow -PassThru
 }
 
@@ -362,9 +418,30 @@ function Get-MpvNetStatus {
   return $res
 }
 
+function Test-TrustedMpvDownloadUrl {
+  param([string]$Url, [string]$AssetName)
+  if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+  $uri = $null
+  if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) { return $false }
+  if ($uri.Scheme -ne 'https') { return $false }
+  $allowedHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
+  if ($allowedHosts -notcontains $uri.Host.ToLowerInvariant()) { return $false }
+  $name = if ($AssetName) { $AssetName } else { [IO.Path]::GetFileName($uri.AbsolutePath) }
+  if ($name -notlike '*setup-x64.exe') { return $false }
+  return $true
+}
+
 function Get-LatestMpvSetupUrl {
   # Пытаемся взять latest через GitHub API (ассет *setup-x64.exe), иначе pinned 7.1.2.0.
   # HttpClient + Wait-UiTask: запрос не блокирует окно, пока ждём ответ.
+  if (-not $Script:HasHttpClient) {
+    Write-Log 'System.Net.Http недоступен, используем pinned mpv.net URL.' 'WARN'
+    return @{
+      Url  = $Script:Cfg.MpvPinnedUrl
+      Tag  = $Script:Cfg.MpvPinnedVersion
+      Name = [IO.Path]::GetFileName($Script:Cfg.MpvPinnedUrl)
+    }
+  }
   $client = $null
   try {
     $client = New-Object System.Net.Http.HttpClient
@@ -375,11 +452,16 @@ function Get-LatestMpvSetupUrl {
     $rel = $json | ConvertFrom-Json
     $asset = @($rel.assets) | Where-Object { $_.name -like '*setup-x64.exe' } | Select-Object -First 1
     if ($asset -and $asset.browser_download_url) {
-      return @{
-        Url  = $asset.browser_download_url
-        Tag  = $rel.tag_name
-        Name = [IO.Path]::GetFileName([string]$asset.name)
+      $url = [string]$asset.browser_download_url
+      $name = [IO.Path]::GetFileName([string]$asset.name)
+      if (Test-TrustedMpvDownloadUrl -Url $url -AssetName $name) {
+        return @{
+          Url  = $url
+          Tag  = $rel.tag_name
+          Name = $name
+        }
       }
+      Write-Log "GitHub API вернул неподходящий URL для mpv.net, fallback на pinned." 'WARN'
     }
   } catch {
     Write-Log "GitHub API недоступен, fallback на pinned: $($_.Exception.Message)" 'WARN'
@@ -577,6 +659,27 @@ function Invoke-DownloadFile {
     $stream = $null
     $fs = $null
     try {
+      if (-not $Script:HasHttpClient) {
+        Write-Log 'System.Net.Http недоступен, используется fallback Invoke-WebRequest.' 'WARN'
+        if ($Bar) { $Bar.IsIndeterminate = $true }
+        if ($StatusLabel) { $StatusLabel.Text = "$(T DlProgress)" }
+        $iwParams = @{
+          Uri = $Url
+          OutFile = $Dest
+          UseBasicParsing = $true
+          TimeoutSec = 900
+          ErrorAction = 'Stop'
+        }
+        Invoke-WebRequest @iwParams
+        if ($Bar) {
+          $Bar.IsIndeterminate = $false
+          $Bar.Value = $BarMax
+        }
+        if (-not (Test-Path -LiteralPath $Dest)) { throw 'Файл не был скачан (fallback).' }
+        Write-Log "Скачано (fallback): $Dest"
+        return
+      }
+
       $client = New-Object System.Net.Http.HttpClient
       $client.Timeout = [TimeSpan]::FromMinutes(15)
       $client.DefaultRequestHeaders.UserAgent.ParseAdd('Anime4K-Installer')
@@ -638,6 +741,7 @@ function Invoke-DownloadFile {
       if ($stream) { try { $stream.Dispose() } catch {} }
       if ($resp) { try { $resp.Dispose() } catch {} }
       if ($client) { try { $client.Dispose() } catch {} }
+      if ($Bar) { try { $Bar.IsIndeterminate = $false } catch {} }
       try { if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force } } catch {}
 
       if ($attempt -ge $attempts) { throw }
@@ -671,6 +775,40 @@ function Invoke-ProcessWaitSilent {
 }
 
 # ------------------------------------------------- Install steps ---
+function Assert-TrustedExecutable {
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [Parameter(Mandatory)][string[]]$SignerPatterns,
+    [string]$ExpectedSha256 = ''
+  )
+  if (-not (Test-Path -LiteralPath $Path)) {
+    throw "Downloaded file not found for verification: $Path"
+  }
+  if ($ExpectedSha256) {
+    $actualHash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    if ($actualHash -ne $ExpectedSha256.ToUpperInvariant()) {
+      try { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue } catch {}
+      throw "SHA256 mismatch for downloaded file: $([IO.Path]::GetFileName($Path))"
+    }
+  }
+  $sig = Get-AuthenticodeSignature -LiteralPath $Path
+  if ($sig.Status -ne 'Valid') {
+    try { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue } catch {}
+    throw "Authenticode signature is invalid for $([IO.Path]::GetFileName($Path)): $($sig.Status)"
+  }
+  $subject = ''
+  if ($sig.SignerCertificate) { $subject = [string]$sig.SignerCertificate.Subject }
+  $matched = $false
+  foreach ($pat in $SignerPatterns) {
+    if ($subject -like "*$pat*") { $matched = $true; break }
+  }
+  if (-not $matched) {
+    try { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue } catch {}
+    throw "Unexpected signer for $([IO.Path]::GetFileName($Path))."
+  }
+  Write-Log "Verified executable signature: $([IO.Path]::GetFileName($Path))" 'OK'
+}
+
 function Install-MpvNetSetup {
   param([string]$SetupExe, [bool]$UseDispatcher = $true)
   Write-Log "Установка mpv.net системно: $SetupExe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS"
@@ -692,17 +830,65 @@ function Install-DotnetRuntime {
   if ($code -notin @(0, 3010)) { throw "Установщик .NET вернул код $code" }
 }
 
+function Expand-ZipFileSafe {
+  param(
+    [Parameter(Mandatory)][string]$ZipPath,
+    [Parameter(Mandatory)][string]$DestinationPath
+  )
+  Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+  $destFull = [System.IO.Path]::GetFullPath($DestinationPath)
+  if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+    $destFull += [System.IO.Path]::DirectorySeparatorChar
+  }
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+  try {
+    foreach ($entry in $archive.Entries) {
+      $entryPath = $entry.FullName -replace '/', '\'
+      if ([string]::IsNullOrWhiteSpace($entryPath)) { continue }
+      $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entryPath))
+      if (-not $targetPath.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsafe ZIP entry path detected: $($entry.FullName)"
+      }
+      $isDir = $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or $entry.Name -eq ''
+      if ($isDir) {
+        if (-not (Test-Path -LiteralPath $targetPath)) {
+          New-Item -Path $targetPath -ItemType Directory -Force | Out-Null
+        }
+        continue
+      }
+      $parent = Split-Path -Path $targetPath -Parent
+      if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -Path $parent -ItemType Directory -Force | Out-Null
+      }
+      $entryStream = $entry.Open()
+      try {
+        $fileStream = [System.IO.File]::Open($targetPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try { $entryStream.CopyTo($fileStream) } finally { $fileStream.Dispose() }
+      } finally {
+        $entryStream.Dispose()
+      }
+    }
+  } finally {
+    $archive.Dispose()
+  }
+}
+
 function Install-AnimePreset {
   param(
     [ValidateSet('Low','High')][string]$Which,
     [int]$BarMin = 0,
     [int]$BarMax = 100
   )
-  $dest = $Script:Cfg.ConfigDir
-  if (-not (Test-Path $dest)) { New-Item $dest -ItemType Directory -Force | Out-Null }
+  $dest = [System.IO.Path]::GetFullPath($Script:Cfg.ConfigDir)
+  $safeAppData = Resolve-SafeTargetAppData -Path $Script:TargetAppData
+  $expectedDest = [System.IO.Path]::GetFullPath((Join-Path $safeAppData 'mpv.net'))
+  if (-not $dest.Equals($expectedDest, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to install preset into unexpected destination: $dest"
+  }
+  if (-not (Test-Path -LiteralPath $dest)) { New-Item -Path $dest -ItemType Directory -Force | Out-Null }
   # shaders подпапка (архивы Tama47 уже содержат shaders/, но гарантируем наличие)
   $shDir = Join-Path $dest 'shaders'
-  if (-not (Test-Path $shDir)) { New-Item $shDir -ItemType Directory -Force | Out-Null }
+  if (-not (Test-Path -LiteralPath $shDir)) { New-Item -Path $shDir -ItemType Directory -Force | Out-Null }
 
   $url = if ($Which -eq 'Low') { $Script:Cfg.AnimeLowUrl } else { $Script:Cfg.AnimeHighUrl }
   $work = New-TempDir
@@ -717,20 +903,7 @@ function Install-AnimePreset {
 
     New-Item -Path $tmp -ItemType Directory -Force | Out-Null
     Write-Log "Распаковка $zip -> $tmp (перезапись молча)"
-    $extracted = $false
-    try {
-      # ZipFile быстрее Expand-Archive из-за отсутствия PowerShell-обвязки
-      Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
-      [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
-      $extracted = $true
-    } catch {
-      # Fallback для сред без ZipFile
-      try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-      New-Item -Path $tmp -ItemType Directory -Force | Out-Null
-      Expand-Archive -Path $zip -DestinationPath $tmp -Force
-      $extracted = $true
-    }
-    if (-not $extracted) { throw 'Не удалось распаковать архив пресета.' }
+    Expand-ZipFileSafe -ZipPath $zip -DestinationPath $tmp
 
     # macOS-метаданные из архивов Tama47 mpv не нужны — вычищаем (__MACOSX, ._*, .DS_Store)
     $macDir = Join-Path $tmp '__MACOSX'
@@ -2954,6 +3127,7 @@ function Start-FullInstall {
   $which = if ($Script:RbLow.IsChecked) { 'Low' } else { 'High' }
   $Script:InstallRunning = $true
   $Script:BtnInstall.IsEnabled = $false
+  if ($Script:BtnRecheck) { $Script:BtnRecheck.IsEnabled = $false }
   # Пресет фиксируется в $which до старта — переключать его во время установки
   # бессмысленно, поэтому блокируем выбор до завершения.
   $Script:RbLow.IsEnabled  = $false
@@ -3021,6 +3195,7 @@ function Start-FullInstall {
       $Script:Bar.Value = 10
       $setup = Join-Path $work $latest.Name
       Invoke-DownloadFile -Url $latest.Url -Dest $setup -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 10 -BarMax 40
+      Assert-TrustedExecutable -Path $setup -SignerPatterns @('Frank Skare')
       $Script:LblStatus.Text = T StInstMpv
       $Script:Bar.Value = 45
       $Script:Bar.IsIndeterminate = $true
@@ -3037,6 +3212,7 @@ function Start-FullInstall {
       $Script:Bar.Value = 60
       $nd = Join-Path $work ([IO.Path]::GetFileName($Script:Cfg.DotnetUrl))
       Invoke-DownloadFile -Url $Script:Cfg.DotnetUrl -Dest $nd -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 60 -BarMax 70
+      Assert-TrustedExecutable -Path $nd -SignerPatterns @('Microsoft Corporation')
       $Script:LblStatus.Text = T StInstNet
       $Script:Bar.IsIndeterminate = $true
       Install-DotnetRuntime -InstallerExe $nd -UseDispatcher $true
@@ -3085,6 +3261,7 @@ function Start-FullInstall {
       $Script:RbLow.IsEnabled  = $true
       $Script:RbHigh.IsEnabled = $true
       $Script:BtnInstall.IsEnabled = $true
+      if ($Script:BtnRecheck) { $Script:BtnRecheck.IsEnabled = $true }
       # Кнопка снова показывает реальный план: после установки это «Обновить пресет»
       Update-InstallAction
     }
@@ -3108,6 +3285,7 @@ function Start-SilentInstall {
       $latest = Get-LatestMpvSetupUrl
       $setup = Join-Path $work $latest.Name
       Invoke-DownloadFile -Url $latest.Url -Dest $setup
+      Assert-TrustedExecutable -Path $setup -SignerPatterns @('Frank Skare')
       Install-MpvNetSetup -SetupExe $setup -UseDispatcher $false
     }
 
@@ -3116,6 +3294,7 @@ function Start-SilentInstall {
     if (-not $dn.Installed) {
       $nd = Join-Path $work ([IO.Path]::GetFileName($Script:Cfg.DotnetUrl))
       Invoke-DownloadFile -Url $Script:Cfg.DotnetUrl -Dest $nd
+      Assert-TrustedExecutable -Path $nd -SignerPatterns @('Microsoft Corporation')
       Install-DotnetRuntime -InstallerExe $nd -UseDispatcher $false
     } else { Write-Host ($(T S2has) -f $dn.Detail) }
 
@@ -3131,7 +3310,10 @@ function Start-SilentInstall {
 
 # ------------------------------------------------- Точка входа ---
 if ($Silent) {
-  try { Start-SilentInstall } finally { Close-LogWriter }
+  try {
+    if (-not $Script:HasHttpClient) { Write-Log 'System.Net.Http недоступен, используется fallback Invoke-WebRequest.' 'WARN' }
+    Start-SilentInstall
+  } finally { Close-LogWriter }
   return
 }
 
@@ -3174,6 +3356,7 @@ $Script:DotPreset = $Script:Window.FindName('dotPreset')
 $Script:RbLow     = $Script:Window.FindName('rbLow')
 $Script:RbHigh    = $Script:Window.FindName('rbHigh')
 $Script:BtnInstall = $Script:Window.FindName('btnInstall')
+$Script:BtnRecheck = $Script:Window.FindName('btnRecheck')
 $Script:TxtInstallBtn   = $Script:Window.FindName('txtInstallBtn')
 $Script:TxtInstallTitle = $Script:Window.FindName('txtInstallTitle')
 $Script:TxtInstallHint  = $Script:Window.FindName('txtInstallHint')
@@ -3188,7 +3371,10 @@ if ($Preset -eq 'Low') { $Script:RbLow.IsChecked = $true } else { $Script:RbHigh
 $Script:RbLow.Add_Checked({ Update-InstallAction })
 $Script:RbHigh.Add_Checked({ Update-InstallAction })
 
-$Script:Window.FindName('btnRecheck').Add_Click({ Update-StatusUI -Notify -Force })
+$Script:BtnRecheck.Add_Click({
+  if ($Script:InstallRunning) { return }
+  Update-StatusUI -Notify -Force
+})
 # RadioButton сам держит взаимоисключение (GroupName=Lang); Set-Language лишь
 # применяет перевод. Guard — чтобы IsChecked изнутри Set-Language не ушёл в рекурсию.
 $Script:Window.FindName('btnLangRu').Add_Checked({
@@ -3201,11 +3387,18 @@ $Script:BtnInstall.Add_Click({ Start-FullInstall })
 $Script:Window.FindName('btnAdvanced').Add_Click({ Show-AdvancedWindow })
 $Script:Window.FindName('btnAbout').Add_Click({ Show-AboutWindow })
 $Script:Window.FindName('btnOpenConfig').Add_Click({
-  $d = $Script:Cfg.ConfigDir
-  if (-not (Test-Path $d)) { New-Item $d -ItemType Directory -Force | Out-Null }
-  Start-Process explorer.exe $d
+  $d = [System.IO.Path]::GetFullPath($Script:Cfg.ConfigDir)
+  $cfgRoot = ([System.IO.Path]::GetFullPath($Script:TargetAppData)).TrimEnd('\') + '\'
+  $dNorm = $d.TrimEnd('\') + '\'
+  if (-not $dNorm.StartsWith($cfgRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Write-Log "Refusing to open unexpected config path: $d" 'ERROR'
+    return
+  }
+  if (-not (Test-Path -LiteralPath $d)) { New-Item -Path $d -ItemType Directory -Force | Out-Null }
+  Start-Process -FilePath explorer.exe -ArgumentList (ConvertTo-ProcessArgument $d)
 })
 
+if (-not $Script:HasHttpClient) { Write-Log 'System.Net.Http недоступен, используется fallback Invoke-WebRequest.' 'WARN' }
 Write-Log $(T OpenLog)
 # Перевод и первый детект — только после появления окна: иначе старт визуально
 # висит, пока сканируется реестр и (в fallback) запускается dotnet.
