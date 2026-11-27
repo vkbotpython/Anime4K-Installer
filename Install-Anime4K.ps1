@@ -6,7 +6,7 @@
     только если он ещё не найден (реестр uninstall + PATH + стандартные папки).
     Версию latest берёт из GitHub API, fallback — v7.1.2.0.
   - Ставит зависимость .NET WindowsDesktop Runtime 10.0.13 x64 (тихо, /quiet).
-  - Создает %APPDATA%\mpv.net и распаковывает туда пресет Anime4K v4.0.1
+  - Разворачивает пресет Anime4K v4.0.1 в активную папку конфига mpv.net
     (Low-end / High-end). Приоритет/порядок шейдеров НЕ правится вручную —
     берется как есть из mpv.conf внутри архива. Перезапись молча (-Force).
   - UI: WPF dark + Mica через DWM (Windows 11; тёмный заголовок, полупрозрачные
@@ -21,12 +21,12 @@
 .PARAMETER Preset
   Пресет для Silent-режима. По умолчанию High.
 .PARAMETER Elevated
-  Служебный флаг: установщик сам ставит его, перезапускаясь с повышением прав.
-  Нужен, чтобы не уйти в цепочку перезапусков, если UAC права не выдал.
+  Служебный флаг: запустить только системную установку с правами администратора.
+.PARAMETER SystemComponents
+  Служебный параметр: какие системные компоненты установить в режиме -Elevated.
 .PARAMETER TargetAppData
-  Служебный флаг: исходный %APPDATA% пользователя. Передаётся при перезапуске,
-  чтобы пресет Anime4K не уехал в профиль другого администратора при UAC.
-  Принимается только абсолютный локальный путь %APPDATA% текущего пользователя.
+  Служебный параметр для перезапуска GUI в STA. Принимается только абсолютный
+  путь %APPDATA% текущего пользователя. При повышении через UAC не передаётся.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1
   powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1 -Silent -Preset Low
@@ -34,10 +34,8 @@
 param(
   [switch]$Silent,
   [ValidateSet('Low','High')][string]$Preset = 'High',
-  # Ставится из Restart-Self: это уже перезапущенный (повышенный) экземпляр
   [switch]$Elevated,
-  # Исходный %APPDATA% пользователя. Нужен, если UAC повышает права под другой
-  # учётной записью: иначе пресет попадёт в профиль администратора.
+  [ValidateSet('Both','MpvNet','Dotnet')][string]$SystemComponents = 'Both',
   [string]$TargetAppData = ''
 )
 
@@ -69,8 +67,8 @@ function Resolve-SafeTargetAppData {
   }
   if ($raw -match '^\\\\[?]\\') { throw 'Invalid TargetAppData: extended-length paths are not allowed.' }
   if ($raw -match '^\\\\') { throw 'Invalid TargetAppData: UNC paths are not allowed.' }
+  if ($raw -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid TargetAppData: path must be absolute.' }
   $full = [System.IO.Path]::GetFullPath($raw)
-  if (-not [System.IO.Path]::IsPathRooted($full)) { throw 'Invalid TargetAppData: path must be absolute.' }
   $root = [System.IO.Path]::GetPathRoot($full)
   if ($root -notmatch '^[A-Za-z]:\\$') { throw 'Invalid TargetAppData: only local drive paths are allowed.' }
   $expectedAppData = if ($env:APPDATA) { [System.IO.Path]::GetFullPath($env:APPDATA).TrimEnd('\') } else { '' }
@@ -82,33 +80,38 @@ function Resolve-SafeTargetAppData {
 }
 
 # ---------------------------------------------------------------- Config ---
-$Script:TargetAppData = Resolve-SafeTargetAppData -Path $TargetAppData
+$Script:TargetAppData = if (-not $Elevated) { Resolve-SafeTargetAppData -Path $TargetAppData }
 $Script:Cfg = @{
   MpvPinnedVersion = 'v7.1.2.0'
   MpvPinnedUrl     = 'https://github.com/mpvnet-player/mpv.net/releases/download/v7.1.2.0/mpv.net-v7.1.2.0-setup-x64.exe'
+  MpvPinnedSha256  = 'D9AD12A9BC007576506EB632BEF0D79389EB0C25D113AB4E22DCB75E386B81D7'
   MpvApiLatest     = 'https://api.github.com/repos/mpvnet-player/mpv.net/releases/latest'
   DotnetUrl        = 'https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/10.0.13/windowsdesktop-runtime-10.0.13-win-x64.exe'
   DotnetVersion    = '10.0.13'
-  DotnetRegPath    = 'HKLM:\SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App'
-  AnimeTag         = 'v4.0.1'
-  AnimeLowUrl      = 'https://github.com/Tama47/Anime4K/releases/download/v4.0.1/GLSL_Windows_Low-end.zip'
-  AnimeHighUrl     = 'https://github.com/Tama47/Anime4K/releases/download/v4.0.1/GLSL_Windows_High-end.zip'
+  DotnetSha512     = 'ADAF5E06B66B145848F3A994B51EA1590D19A5C02F6E7C5899ED896BBDB020AF6386D2EAEF613034D697388ADAF48AA8C3291343F0BBB5F8E62E37AFF9564A00'
+  AnimePresets     = @{
+    Low = @{
+      Url = 'https://github.com/Tama47/Anime4K/releases/download/v4.0.1/GLSL_Windows_Low-end.zip'
+      Sha256 = 'A38A4E7CC80BFB76F54445BC52C044DE550E8A9BF7EDC01494342BA98DDC2DFD'
+    }
+    High = @{
+      Url = 'https://github.com/Tama47/Anime4K/releases/download/v4.0.1/GLSL_Windows_High-end.zip'
+      Sha256 = 'F7DC0B1FC6F1F6865EF34EC793D2D7E934BF3FB48C36D5D7A9F88F718D896A6B'
+    }
+  }
   # «О программе»: соцсети автора и донат — как в README проекта
   SocialYouTube    = 'https://www.youtube.com/@avencores/'
   SocialTelegram   = 'https://t.me/avencoresyt'
   SocialVk         = 'https://vk.ru/avencoresreuploads'
   SocialDzen       = 'https://dzen.ru/avencores'
   DonateSber       = '2202 2050 1464 4675'
-  ConfigDir        = (Join-Path $Script:TargetAppData 'mpv.net')
-  LogFile          = (Join-Path $env:TEMP 'Anime4K-Install.log')
+  LogFile          = Join-Path $env:TEMP $(if ($Elevated) { 'Anime4K-SystemInstall.log' } else { 'Anime4K-Install.log' })
 }
 $Script:Lang = 'RU'
 # Путь к самому файлу скрипта — нужен перезапуску (STA и повышение прав).
 # Внутри функций $MyInvocation указывает уже на функцию, поэтому фиксируем здесь.
 $Script:SelfPath = if ($PSCommandPath) { $PSCommandPath }
   elseif ($MyInvocation.MyCommand.Path) { $MyInvocation.MyCommand.Path } else { '' }
-# Идёт перезапуск: пока новый экземпляр поднимается, старый не должен ничего начинать
-$Script:Restarting = $false
 $Script:InstallRunning = $false
 # UI-хендлы объявляем заранее: в -Silent их нет, а StrictMode бросает на необъявленных переменных
 $Script:Window = $null
@@ -220,8 +223,17 @@ function Wait-UiSlice {
 
 function Wait-UiTask {
   # Ждёт .NET Task, не блокируя WPF: пока задача не готова, крутим DispatcherFrame.
-  param([Parameter(Mandatory)]$Task)
-  if ($null -eq $Task) { return $null }
+  param(
+    [Parameter(Mandatory)][Threading.Tasks.Task]$Task,
+    [Threading.Tasks.Task]$Deadline = $null
+  )
+  if ($Deadline) {
+    if ($Deadline.IsCompleted) { throw 'Превышен таймаут загрузки.' }
+    if (-not $Task.IsCompleted) {
+      $completed = Wait-UiTask -Task ([Threading.Tasks.Task]::WhenAny([Threading.Tasks.Task[]]@($Task, $Deadline)))
+      if ($completed -eq $Deadline) { throw 'Превышен таймаут загрузки.' }
+    }
+  }
   if ($Script:Window -and [Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA') {
     while (-not $Task.IsCompleted) {
       if ($Script:UiPumpFrame) { Start-Sleep -Milliseconds 15 }
@@ -288,71 +300,45 @@ function Assert-64BitWindows {
   }
 }
 
-# ------------------------------------------------- Перезапуск себя ---
-# Единственная точка перезапуска: STA-режим и повышение прав.
-# Раньше оба места плодили окна и процессы: старый экземпляр продолжал работать
-# (кнопка снова активна => каждый клик рождал ещё один elevated powershell),
-# а повышенный powershell всегда получает СВОЮ консоль и висел отдельным окном.
-# Теперь консоль нового elevated-процесса скрыта, а вызывающий код закрывает себя.
+# ------------------------------------------------- STA и системная установка через UAC ---
 function Get-SelfPath {
   if (-not $Script:SelfPath) { return $null }
   try { return (Resolve-Path -LiteralPath $Script:SelfPath -ErrorAction Stop).Path } catch { return $null }
 }
 
-function Get-SelfProcessArguments {
+function Start-InstallerProcess {
   param(
-    [Parameter(Mandatory)][string]$ScriptPath,
     [ValidateSet('Low','High')][string]$Preset = 'High',
-    [switch]$Elevated
+    [ValidateSet('Both','MpvNet','Dotnet')][string]$SystemComponents
   )
-  $safePath = [System.IO.Path]::GetFullPath($ScriptPath)
-  $safeAppData = Resolve-SafeTargetAppData -Path $Script:TargetAppData
+  $me = Get-SelfPath
+  if (-not $me) { throw (T NoSelfPath) }
+  $systemDir = [Environment]::GetFolderPath('System')
+  $powershell = Join-Path $systemDir 'WindowsPowerShell\v1.0\powershell.exe'
   $parts = @(
     '-NoProfile'
     '-ExecutionPolicy', 'Bypass'
-    '-STA'
-    '-File', (ConvertTo-ProcessArgument $safePath)
-    '-Preset', $Preset
-    '-TargetAppData', (ConvertTo-ProcessArgument $safeAppData)
+    '-File', (ConvertTo-ProcessArgument $me)
   )
-  if ($Elevated) { $parts += '-Elevated' }
-  return ($parts -join ' ')
-}
-
-function Restart-Self {
-  param(
-    [ValidateSet('Low','High')][string]$Preset = 'High',
-    [switch]$Elevated
-  )
-  $me = Get-SelfPath
-  # Без файла на диске перезапуск невозможен (запуск вида irm ... | iex)
-  if (-not $me) { throw (T NoSelfPath) }
-  $common = Get-SelfProcessArguments -ScriptPath $me -Preset $Preset
-  if ($Elevated) {
-    $commonElevated = Get-SelfProcessArguments -ScriptPath $me -Preset $Preset -Elevated
+  if ($SystemComponents) {
     $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName        = 'powershell.exe'
-    # -WindowStyle Hidden: у elevated-процесса своя консоль, без флага она остаётся окном.
-    # -Elevated: помечаем нового себя, чтобы при отказе UAC не уйти в цепочку перезапусков
-    $psi.Arguments       = '-WindowStyle Hidden ' + $commonElevated
-    # Verb=runas работает только с UseShellExecute=$true (в .NET 5+ по умолчанию false)
+    $psi.FileName        = $powershell
+    $psi.Arguments       = (@('-WindowStyle', 'Hidden') + $parts + @('-Elevated', '-SystemComponents', $SystemComponents)) -join ' '
+    $psi.WorkingDirectory = $systemDir
     $psi.UseShellExecute = $true
     $psi.WindowStyle     = [Diagnostics.ProcessWindowStyle]::Hidden
     $psi.Verb            = 'runas'
-    Write-Log "Restarting elevated (validated args)." 'INFO'
     return [Diagnostics.Process]::Start($psi)
   }
-  # Без повышения наследуем текущую консоль (нового окна не появляется вообще),
-  # но не блокируем её, как делал прежний вызов через & powershell.exe
-  Write-Log "Restarting (validated args)." 'INFO'
-  return Start-Process -FilePath 'powershell.exe' -ArgumentList $common -NoNewWindow -PassThru
+  $parts += @('-Preset', $Preset, '-TargetAppData', (ConvertTo-ProcessArgument $Script:TargetAppData))
+  return Start-Process -FilePath $powershell -ArgumentList ('-STA ' + ($parts -join ' ')) -NoNewWindow -PassThru
 }
 
 # ------------------------------------------------- Detection: mpv.net ---
 function Get-MpvNetStatus {
   # Возвращает @{ Installed=$bool; Version=$str; Exe=$path }
-  param([switch]$Force)
-  if (-not $Force -and $null -ne $Script:MpvStatusCache) { return $Script:MpvStatusCache }
+  param([switch]$Force, [switch]$SystemOnly)
+  if (-not $SystemOnly -and -not $Force -and $null -ne $Script:MpvStatusCache) { return $Script:MpvStatusCache }
 
   $res = @{ Installed = $false; Version = ''; Exe = '' }
   # На 64-битной Windows из 32-битного PowerShell $env:ProgramFiles указывает
@@ -362,17 +348,17 @@ function Get-MpvNetStatus {
   $cands = @()
   if ($pf64) { $cands += (Join-Path $pf64 'mpv.net\mpvnet.exe') }
   if ($pf86) { $cands += (Join-Path $pf86 'mpv.net\mpvnet.exe') }
-  if ($env:LocalAppData) { $cands += (Join-Path $env:LocalAppData 'mpv.net\mpvnet.exe') }
+  if (-not $SystemOnly -and $env:LocalAppData) { $cands += (Join-Path $env:LocalAppData 'mpv.net\mpvnet.exe') }
 
   foreach ($p in $cands) {
-    if ($p -and (Test-Path -LiteralPath $p)) {
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
       $res.Exe = $p
       $res.Installed = $true
       break
     }
   }
-  if (-not $res.Installed) {
-    $cmd = Get-Command mpvnet.exe -ErrorAction SilentlyContinue
+  if (-not $res.Installed -and -not $SystemOnly) {
+    $cmd = Get-Command mpvnet.exe -CommandType Application -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) { $res.Exe = $cmd.Source; $res.Installed = $true }
   }
   # Если exe уже найден, реестр не нужен: версию берём из файла.
@@ -381,7 +367,7 @@ function Get-MpvNetStatus {
     if ($res.Exe) {
       try { $res.Version = (Get-Item -LiteralPath $res.Exe).VersionInfo.FileVersion } catch {}
     }
-    $Script:MpvStatusCache = $res
+    if (-not $SystemOnly) { $Script:MpvStatusCache = $res }
     return $res
   }
 
@@ -390,9 +376,9 @@ function Get-MpvNetStatus {
   # PSObject.Properties, а не напрямую.
   $keys = @(
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
   )
+  if (-not $SystemOnly) { $keys += 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' }
   foreach ($k in $keys) {
     try {
       $apps = Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {
@@ -404,218 +390,210 @@ function Get-MpvNetStatus {
         $ver = $a.PSObject.Properties['DisplayVersion']
         if ($ver -and $ver.Value) { $res.Version = [string]$ver.Value }
         $loc = $a.PSObject.Properties['InstallLocation']
-        if (-not $res.Exe -and $loc -and $loc.Value) {
+        if ($loc -and $loc.Value) {
           $e = Join-Path ([string]$loc.Value) 'mpvnet.exe'
-          if (Test-Path -LiteralPath $e) { $res.Exe = $e }
+          if (Test-Path -LiteralPath $e -PathType Leaf) { $res.Exe = $e; break }
         }
       }
     } catch {}
+    if ($res.Exe) { break }
   }
   if ($res.Installed -and -not $res.Version -and $res.Exe -and (Test-Path -LiteralPath $res.Exe)) {
     try { $res.Version = (Get-Item -LiteralPath $res.Exe).VersionInfo.FileVersion } catch {}
   }
-  $Script:MpvStatusCache = $res
+  if (-not $SystemOnly) { $Script:MpvStatusCache = $res }
   return $res
 }
 
-function Test-TrustedMpvDownloadUrl {
-  param([string]$Url, [string]$AssetName)
-  if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
-  $uri = $null
-  if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) { return $false }
-  if ($uri.Scheme -ne 'https') { return $false }
-  $allowedHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
-  if ($allowedHosts -notcontains $uri.Host.ToLowerInvariant()) { return $false }
-  $name = if ($AssetName) { $AssetName } else { [IO.Path]::GetFileName($uri.AbsolutePath) }
-  if ($name -notlike '*setup-x64.exe') { return $false }
-  return $true
+function Get-MpvNetConfigDir {
+  param([Parameter(Mandatory)][hashtable]$Mpv)
+  # Совпадает с порядком поиска mpv.net: существующий MPVNET_HOME, portable_config, AppData.
+  if ($env:MPVNET_HOME) {
+    try {
+      $custom = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:MPVNET_HOME)
+      if ([IO.Directory]::Exists($custom)) { return [IO.Path]::GetFullPath($custom) }
+    } catch {}
+  }
+  if ($Mpv.Exe) {
+    $exe = Get-Item -LiteralPath $Mpv.Exe -ErrorAction SilentlyContinue
+    if ($exe) {
+      $exePath = $exe.FullName
+      $target = $exe.PSObject.Properties['Target']
+      if ($target -and $target.Value) {
+        $exePath = [IO.Path]::Combine($exe.DirectoryName, [string]($target.Value | Select-Object -First 1))
+      }
+      $portable = Join-Path ([IO.Path]::GetDirectoryName($exePath)) 'portable_config'
+      if ([IO.Directory]::Exists($portable)) { return [IO.Path]::GetFullPath($portable) }
+    }
+  }
+  return (Join-Path $Script:TargetAppData 'mpv.net')
 }
 
 function Get-LatestMpvSetupUrl {
-  # Пытаемся взять latest через GitHub API (ассет *setup-x64.exe), иначе pinned 7.1.2.0.
-  # HttpClient + Wait-UiTask: запрос не блокирует окно, пока ждём ответ.
-  if (-not $Script:HasHttpClient) {
-    Write-Log 'System.Net.Http недоступен, используем pinned mpv.net URL.' 'WARN'
-    return @{
-      Url  = $Script:Cfg.MpvPinnedUrl
-      Tag  = $Script:Cfg.MpvPinnedVersion
-      Name = [IO.Path]::GetFileName($Script:Cfg.MpvPinnedUrl)
-    }
+  $pinned = @{
+    Url    = $Script:Cfg.MpvPinnedUrl
+    Tag    = $Script:Cfg.MpvPinnedVersion
+    Name   = [IO.Path]::GetFileName($Script:Cfg.MpvPinnedUrl)
+    Sha256 = $Script:Cfg.MpvPinnedSha256
   }
+  if (-not $Script:HasHttpClient) { return $pinned }
+  $handler = $null
   $client = $null
   try {
-    $client = New-Object System.Net.Http.HttpClient
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
     $client.Timeout = [TimeSpan]::FromSeconds(20)
     $client.DefaultRequestHeaders.UserAgent.ParseAdd('Anime4K-Installer')
     $task = $client.GetStringAsync($Script:Cfg.MpvApiLatest)
     $json = Wait-UiTask $task
     $rel = $json | ConvertFrom-Json
-    $asset = @($rel.assets) | Where-Object { $_.name -like '*setup-x64.exe' } | Select-Object -First 1
-    if ($asset -and $asset.browser_download_url) {
-      $url = [string]$asset.browser_download_url
-      $name = [IO.Path]::GetFileName([string]$asset.name)
-      if (Test-TrustedMpvDownloadUrl -Url $url -AssetName $name) {
-        return @{
-          Url  = $url
-          Tag  = $rel.tag_name
-          Name = $name
-        }
+    $tag = [string]$rel.tag_name
+    if ($tag -eq $pinned.Tag) { return $pinned }
+    if ($tag -match '\Av[0-9]+(?:\.[0-9]+){2,3}\z') {
+      $name = "mpv.net-$tag-setup-x64.exe"
+      $url = "https://github.com/mpvnet-player/mpv.net/releases/download/$tag/$name"
+      $asset = $rel.assets | Where-Object { $_.name -ceq $name -and $_.browser_download_url -ceq $url } | Select-Object -First 1
+      if ($asset -and $asset.PSObject.Properties['digest'] -and $asset.digest -match '\Asha256:([0-9a-f]{64})\z') {
+        return @{ Url = $url; Tag = $tag; Name = $name; Sha256 = $Matches[1] }
       }
-      Write-Log "GitHub API вернул неподходящий URL для mpv.net, fallback на pinned." 'WARN'
     }
+    Write-Log 'В последнем релизе mpv.net нет подходящего x64-установщика с SHA-256; используется закреплённый релиз.' 'WARN'
   } catch {
     Write-Log "GitHub API недоступен, fallback на pinned: $($_.Exception.Message)" 'WARN'
   } finally {
     if ($client) { try { $client.Dispose() } catch {} }
+    elseif ($handler) { $handler.Dispose() }
   }
-  return @{
-    Url  = $Script:Cfg.MpvPinnedUrl
-    Tag  = $Script:Cfg.MpvPinnedVersion
-    Name = [IO.Path]::GetFileName($Script:Cfg.MpvPinnedUrl)
-  }
+  return $pinned
 }
 
 # ------------------------------------------------- Detection: .NET ---
 function Test-DotnetVersion {
   # Нужен тот же major/minor и версия не ниже указанной: 10.0.14 тоже подходит.
   param([string]$Version, [version]$Want)
+  if ($Version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') { return $false }
   $v = $null
   if (-not [version]::TryParse($Version, [ref]$v)) { return $false }
   return ($v.Major -eq $Want.Major -and $v.Minor -eq $Want.Minor -and $v -ge $Want)
 }
 
-function Invoke-ProcessCapture {
-  # Запускает процесс с захватом stdout/stderr и не блокирует WPF.
-  param(
-    [Parameter(Mandatory)][string]$FilePath,
-    [string]$Arguments = '',
-    [int]$TimeoutSec = 20
-  )
-  $psi = New-Object Diagnostics.ProcessStartInfo
-  $psi.FileName = $FilePath
-  $psi.Arguments = $Arguments
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $p = [Diagnostics.Process]::Start($psi)
-  if (-not $p) { throw "Не удалось запустить процесс: $FilePath" }
+function Test-X64Binary {
+  param([string]$Path)
+  $reader = $null
   try {
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (-not $p.HasExited) {
-      if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
-        try { $p.Kill() } catch {}
-        throw "Процесс превысил таймаут ${TimeoutSec}с: $FilePath"
-      }
-      Wait-UiSlice -Milliseconds 20
-    }
-    return @{
-      ExitCode = $p.ExitCode
-      Output   = [string](Wait-UiTask $outTask)
-      Error    = [string](Wait-UiTask $errTask)
-    }
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    if ($reader.ReadUInt16() -ne 0x5A4D) { return $false }  # MZ
+    $reader.BaseStream.Position = 0x3C
+    $reader.BaseStream.Position = $reader.ReadUInt32()
+    return ($reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664)  # PE, AMD64
+  } catch {
+    return $false
   } finally {
-    try { $p.Dispose() } catch {}
+    if ($reader) { $reader.Dispose() }
   }
 }
 
 function Get-DotnetStatus {
-  param([switch]$Force)
-  if (-not $Force -and $null -ne $Script:DotnetStatusCache) { return $Script:DotnetStatusCache }
+  param([switch]$Force, [switch]$SystemOnly)
+  if (-not $SystemOnly -and -not $Force -and $null -ne $Script:DotnetStatusCache) { return $Script:DotnetStatusCache }
 
   $res = @{ Installed = $false; Detail = '' }
   $want = [version]$Script:Cfg.DotnetVersion
-
-  # 1) реестр dotnet — самый быстрый путь: имена значений и есть версии
+  # Читаем x64-представление реестра даже из 32-битного PowerShell. Ничего не запускаем из PATH.
+  $roots = @()
+  if (-not $SystemOnly) { $roots += @($env:DOTNET_ROOT_X64, $env:DOTNET_ROOT) }
+  $hklm = $null
+  $key = $null
   try {
-    $r = Get-ItemProperty $Script:Cfg.DotnetRegPath -ErrorAction SilentlyContinue
-    if ($r) {
-      $hit = @($r.PSObject.Properties.Name) |
-        Where-Object { Test-DotnetVersion $_ $want } |
-        Select-Object -First 1
-      if ($hit) {
-        $res.Installed = $true
-        $res.Detail = "Microsoft.WindowsDesktop.App $hit (registry)"
-        $Script:DotnetStatusCache = $res
-        return $res
-      }
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $key = $hklm.OpenSubKey('SOFTWARE\dotnet\Setup\InstalledVersions\x64')
+    if ($key) { $roots += $key.GetValue('InstallLocation') }
+  } catch {} finally {
+    if ($key) { $key.Dispose() }
+    if ($hklm) { $hklm.Dispose() }
+  }
+  $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
+  if ($pf) { $roots += @((Join-Path $pf 'dotnet'), (Join-Path $pf 'dotnet\x64')) }
+  foreach ($root in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+    $desktop = [IO.Path]::Combine($root, 'shared\Microsoft.WindowsDesktop.App')
+    $hit = Get-ChildItem -LiteralPath $desktop -Directory -ErrorAction SilentlyContinue | Where-Object {
+      (Test-DotnetVersion $_.Name $want) -and (Test-X64Binary (Join-Path $_.FullName 'wpfgfx_cor3.dll'))
+    } | Select-Object -First 1
+    if ($hit) {
+      $res.Installed = $true
+      $res.Detail = $hit.FullName
+      break
     }
-  } catch {}
-
-  # 2) папка shared fx — без запуска процесса
-  $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-  if ($pf) {
-    try {
-      $base = Join-Path $pf 'dotnet\shared\Microsoft.WindowsDesktop.App'
-      if (Test-Path -LiteralPath $base) {
-        $hit = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
-          Where-Object { Test-DotnetVersion $_.Name $want } |
-          Select-Object -First 1
-        if ($hit) {
-          $res.Installed = $true
-          $res.Detail = $hit.FullName
-          $Script:DotnetStatusCache = $res
-          return $res
-        }
-      }
-    } catch {}
   }
 
-  # 3) dotnet --list-runtimes — только fallback, потому что это запуск процесса
-  try {
-    $cmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
-    if ($cmd -and $cmd.Source) {
-      $cap = Invoke-ProcessCapture -FilePath $cmd.Source -Arguments '--list-runtimes' -TimeoutSec 20
-      if ($cap.ExitCode -eq 0) {
-        $line = @($cap.Output -split "`r?`n") | Where-Object {
-          if ($_ -match 'Microsoft\.WindowsDesktop\.App\s+([0-9]+\.[0-9]+\.[0-9]+)') {
-            Test-DotnetVersion $matches[1] $want
-          } else { $false }
-        } | Select-Object -First 1
-        if ($line) {
-          $res.Installed = $true
-          $res.Detail = $line.Trim()
-        }
-      }
-    }
-  } catch {}
-
-  $Script:DotnetStatusCache = $res
+  if (-not $SystemOnly) { $Script:DotnetStatusCache = $res }
   return $res
 }
 
 # ------------------------------------------------- Detection: Anime4K preset ---
-function Get-AnimePresetStatus {
-  # Какой GLSL-пресет Anime4K уже развёрнут в %APPDATA%\mpv.net.
-  # Оба архива Tama47 v4.0.1 содержат один и тот же набор .glsl — отличия в
-  # mpv.conf/input.conf: Low помечен «lower-end GPU / (Fast)» и использует
-  # _S-варианты шейдеров, High — «higher-end GPU / (HQ)» и _VL-варианты.
-  # Возвращает @{ State = 'None'|'Low'|'High'|'Unknown'; Files = <кол-во .glsl> }
-  param([switch]$Force)
-  if (-not $Force -and $null -ne $Script:AnimePresetCache) { return $Script:AnimePresetCache }
-  $res = @{ State = 'None'; Files = 0 }
-  $conf = Join-Path $Script:Cfg.ConfigDir 'mpv.conf'
-  $shDir = Join-Path $Script:Cfg.ConfigDir 'shaders'
-  try { $res.Files = @(Get-ChildItem $shDir -Filter '*.glsl' -File -ErrorAction SilentlyContinue).Count } catch { $res.Files = 0 }
-  if (-not (Test-Path $conf)) {
-    # конфига нет: шейдеры без конфига — частичная (неопознанная) установка
-    if ($res.Files -gt 0) { $res.State = 'Unknown' }
-    $Script:AnimePresetCache = $res
+function Read-AnimePreset {
+  param([Parameter(Mandatory)][string]$ConfigDir)
+  $res = @{ State = 'None'; Shaders = @() }
+  $mpvConf = Join-Path $ConfigDir 'mpv.conf'
+  $inputConf = Join-Path $ConfigDir 'input.conf'
+  $shDir = Join-Path $ConfigDir 'shaders'
+  $res.Shaders = @(Get-ChildItem -LiteralPath $shDir -Filter 'Anime4K_*.glsl' -File -Force -ErrorAction SilentlyContinue)
+  if ($res.Shaders.Count -gt 0) { $res.State = 'Unknown' }
+
+  try {
+    $mpvLines = if ([IO.File]::Exists($mpvConf)) { [IO.File]::ReadAllLines($mpvConf) }
+    $inputLines = if ([IO.File]::Exists($inputConf)) { [IO.File]::ReadAllLines($inputConf) }
+  } catch {
+    $res.State = 'Unknown'
     return $res
   }
-  $blob = ''
-  foreach ($f in @($conf, (Join-Path $Script:Cfg.ConfigDir 'input.conf'))) {
-    if (Test-Path $f) { try { $blob += (Get-Content $f -Raw -ErrorAction SilentlyContinue) } catch {} }
+  $activeLines = @($mpvLines; $inputLines) | Where-Object { $_ -and $_ -notmatch '^\s*#' }
+  if ($activeLines -match 'Anime4K_') { $res.State = 'Unknown' }
+  $defaults = @($mpvLines | Where-Object { $_ -match '^\s*glsl-shaders\s*=' })
+  if ($defaults.Count -ne 1 -or $defaults[0] -notmatch '^\s*glsl-shaders\s*=\s*"([^"]+)"\s*(?:#.*)?$') { return $res }
+  $defaultChain = $Matches[1].Replace('\', '/')
+
+  $bindings = @{}
+  foreach ($line in $inputLines) {
+    if ($line -match '^\s*CTRL\+([0-6])\s+') {
+      $key = $Matches[1]
+      if ($bindings.ContainsKey($key)) { return $res }
+      if ($key -eq '0' -and $line -match '^\s*CTRL\+0\s+no-osd\s+change-list\s+glsl-shaders\s+clr\s') {
+        $bindings[$key] = ''
+      } elseif ($key -ne '0' -and $line -match '^\s*CTRL\+[1-6]\s+no-osd\s+change-list\s+glsl-shaders\s+set\s+"([^"]+)"') {
+        $bindings[$key] = $Matches[1].Replace('\', '/')
+      } else { return $res }
+    }
   }
-  if ($blob -match 'higher-end GPU' -or $blob -match 'Mode A \(HQ\)' -or $blob -match '_VL\.glsl') {
-    $res.State = 'High'
-  } elseif ($blob -match 'lower-end GPU' -or $blob -match 'Mode A \(Fast\)' -or $blob -match '_S\.glsl') {
-    $res.State = 'Low'
-  } elseif ($blob -match 'Anime4K_') {
-    $res.State = 'Unknown'   # шейдеры есть, но цепочки не из шаблонов Low/High
+  if ($bindings.Count -ne 7 -or $bindings['1'] -ne $defaultChain) { return $res }
+
+  $available = @{}
+  foreach ($shader in $res.Shaders) {
+    if ($shader.Length -gt 0) { $available[$shader.Name] = $true }
   }
+  foreach ($chain in $bindings.Values) {
+    if (-not $chain) { continue }
+    foreach ($path in ($chain -split ';')) {
+      if ($path -notmatch '\A~~/shaders/(Anime4K_[a-z0-9_]+\.glsl)\z' -or -not $available.ContainsKey($Matches[1])) { return $res }
+    }
+  }
+  # Mode A одинаков в mpv.conf и Ctrl+1; отличительные шейдеры берём из цепочки.
+  $prefix = '~~/shaders/Anime4K_'
+  $shared = "${prefix}AutoDownscalePre_x2.glsl;${prefix}AutoDownscalePre_x4.glsl"
+  $low = "${prefix}Clamp_Highlights.glsl;${prefix}Restore_CNN_M.glsl;${prefix}Upscale_CNN_x2_M.glsl;${shared};${prefix}Upscale_CNN_x2_S.glsl"
+  $high = "${prefix}Clamp_Highlights.glsl;${prefix}Restore_CNN_VL.glsl;${prefix}Upscale_CNN_x2_VL.glsl;${shared};${prefix}Upscale_CNN_x2_M.glsl"
+  if ($defaultChain -eq $low) { $res.State = 'Low' }
+  if ($defaultChain -eq $high) { $res.State = 'High' }
+  return $res
+}
+
+function Get-AnimePresetStatus {
+  param([switch]$Force)
+  $dir = Get-MpvNetConfigDir (Get-MpvNetStatus)
+  if (-not $Force -and $Script:AnimePresetCache -and $Script:AnimePresetCache.Path -eq $dir) { return $Script:AnimePresetCache }
+  $layout = Read-AnimePreset $dir
+  $res = @{ State = $layout.State; Files = $layout.Shaders.Count; Path = $dir }
   $Script:AnimePresetCache = $res
   return $res
 }
@@ -641,7 +619,8 @@ function Invoke-DownloadFile {
     # Сегмент общего прогресса: 0..100% этой загрузки проецируются в [BarMin..BarMax],
     # чтобы полоса не откатывалась назад при переходе к следующему этапу
     [int]$BarMin = 0,
-    [int]$BarMax = 100
+    [int]$BarMax = 100,
+    [ValidateRange(1,900)][int]$TimeoutSec = 900
   )
   $dir = Split-Path -Path $Dest -Parent
   if ($dir -and -not (Test-Path -LiteralPath $dir)) {
@@ -654,46 +633,34 @@ function Invoke-DownloadFile {
 
   $attempts = 3
   for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+    $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
+    $deadline = [Threading.Tasks.Task]::Delay(-1, $timeout.Token)
     $client = $null
+    $request = $null
     $resp = $null
     $stream = $null
     $fs = $null
+    $failure = $null
     try {
-      if (-not $Script:HasHttpClient) {
-        Write-Log 'System.Net.Http недоступен, используется fallback Invoke-WebRequest.' 'WARN'
-        if ($Bar) { $Bar.IsIndeterminate = $true }
-        if ($StatusLabel) { $StatusLabel.Text = "$(T DlProgress)" }
-        $iwParams = @{
-          Uri = $Url
-          OutFile = $Dest
-          UseBasicParsing = $true
-          TimeoutSec = 900
-          ErrorAction = 'Stop'
-        }
-        Invoke-WebRequest @iwParams
-        if ($Bar) {
-          $Bar.IsIndeterminate = $false
-          $Bar.Value = $BarMax
-        }
-        if (-not (Test-Path -LiteralPath $Dest)) { throw 'Файл не был скачан (fallback).' }
-        Write-Log "Скачано (fallback): $Dest"
-        return
+      if ($StatusLabel) { $StatusLabel.Text = T DlProgress }
+      if ($Bar) { $Bar.IsIndeterminate = $true }
+      if ($Script:HasHttpClient) {
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('Anime4K-Installer')
+        $respTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $timeout.Token)
+        $resp = Wait-UiTask -Task $respTask -Deadline $deadline
+        [void]$resp.EnsureSuccessStatusCode()
+        $total = [long]$resp.Content.Headers.ContentLength
+        $stream = Wait-UiTask -Task ($resp.Content.ReadAsStreamAsync()) -Deadline $deadline
+      } else {
+        $request = [Net.WebRequest]::CreateHttp($Url)
+        $request.UserAgent = 'Anime4K-Installer'
+        $resp = Wait-UiTask -Task ($request.GetResponseAsync()) -Deadline $deadline
+        $total = $resp.ContentLength
+        $stream = $resp.GetResponseStream()
       }
-
-      $client = New-Object System.Net.Http.HttpClient
-      $client.Timeout = [TimeSpan]::FromMinutes(15)
-      $client.DefaultRequestHeaders.UserAgent.ParseAdd('Anime4K-Installer')
-
-      $respTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-      $resp = Wait-UiTask $respTask
-      [void]$resp.EnsureSuccessStatusCode()
-
-      $total = 0L
-      $len = $resp.Content.Headers.ContentLength
-      if ($null -ne $len) { $total = [long]$len }
-
-      $streamTask = $resp.Content.ReadAsStreamAsync()
-      $stream = Wait-UiTask $streamTask
+      if ($Bar -and $total -gt 0) { $Bar.IsIndeterminate = $false }
       $fs = [IO.File]::Create($Dest)
 
       # 1 МБ вместо 64 КБ: меньше итераций и обращений к диску
@@ -704,8 +671,8 @@ function Invoke-DownloadFile {
       $uiSw = [Diagnostics.Stopwatch]::StartNew()
 
       while ($true) {
-        $readTask = $stream.ReadAsync($buf, 0, $buf.Length)
-        $n = Wait-UiTask $readTask
+        $readTask = $stream.ReadAsync($buf, 0, $buf.Length, $timeout.Token)
+        $n = Wait-UiTask -Task $readTask -Deadline $deadline
         if ($n -le 0) { break }
         $fs.Write($buf, 0, $n)
         $got += $n
@@ -730,24 +697,27 @@ function Invoke-DownloadFile {
       if ($total -gt 0 -and $got -ne $total) {
         throw "Неполная загрузка: получено $got из $total байт."
       }
+      if ($got -eq 0) { throw 'Скачан пустой файл.' }
       $fs.Close(); $fs = $null
-      $stream.Dispose(); $stream = $null
-      $resp.Dispose(); $resp = $null
-      $client.Dispose(); $client = $null
+      if ($Bar) { $Bar.Value = $BarMax }
       Write-Log "Скачано: $Dest"
       return
     } catch {
-      if ($fs) { try { $fs.Close() } catch {} }
+      $failure = $_
+    } finally {
+      try { $timeout.Cancel() } catch {}
+      if ($request -and $failure) { try { $request.Abort() } catch {} }
+      if ($fs) { try { $fs.Dispose() } catch {} }
       if ($stream) { try { $stream.Dispose() } catch {} }
       if ($resp) { try { $resp.Dispose() } catch {} }
       if ($client) { try { $client.Dispose() } catch {} }
-      if ($Bar) { try { $Bar.IsIndeterminate = $false } catch {} }
-      try { if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force } } catch {}
-
-      if ($attempt -ge $attempts) { throw }
-      Write-Log "Ошибка скачивания (попытка $attempt из $attempts): $($_.Exception.Message)" 'WARN'
-      Wait-UiSlice -Milliseconds (500 * $attempt)
+      $timeout.Dispose()
+      if ($Bar) { $Bar.IsIndeterminate = $false }
     }
+    if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force }
+    if ($attempt -ge $attempts) { throw $failure }
+    Write-Log "Ошибка скачивания (попытка $attempt из $attempts): $($failure.Exception.Message)" 'WARN'
+    Wait-UiSlice -Milliseconds (500 * $attempt)
   }
 }
 
@@ -764,67 +734,71 @@ function Invoke-ProcessWait {
   return $Proc.ExitCode
 }
 
-function Invoke-ProcessWaitSilent {
-  # вариант для Silent-режима (без Dispatcher)
-  param([Parameter(Mandatory)][Diagnostics.Process]$Proc, [int]$TimeoutSec = 600)
-  if (-not $Proc.WaitForExit($TimeoutSec * 1000)) {
-    try { $Proc.Kill() } catch {}
-    throw 'Процесс превысил таймаут.'
+function Enter-InstallMutex {
+  param([string]$Name, [int]$TimeoutSec = 120)
+  $mutex = [Threading.Mutex]::new($false, $Name)
+  $acquired = $false
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    do {
+      try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+      if ($acquired) { return $mutex }
+      Wait-UiSlice -Milliseconds 100
+    } while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec)
+    throw 'Истекло время ожидания другой запущенной установки.'
+  } finally {
+    if (-not $acquired) { $mutex.Dispose() }
   }
-  return $Proc.ExitCode
 }
 
 # ------------------------------------------------- Install steps ---
+function Assert-FileHash {
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [Parameter(Mandatory)][string]$Expected,
+    [ValidateSet('SHA256','SHA512')][string]$Algorithm = 'SHA256'
+  )
+  $name = [IO.Path]::GetFileName($Path)
+  if ((Get-FileHash -LiteralPath $Path -Algorithm $Algorithm).Hash -ne $Expected) {
+    throw "$Algorithm mismatch for downloaded file: $name"
+  }
+  Write-Log "Verified ${Algorithm}: $name" 'OK'
+}
+
 function Assert-TrustedExecutable {
   param(
     [Parameter(Mandatory)][string]$Path,
-    [Parameter(Mandatory)][string[]]$SignerPatterns,
-    [string]$ExpectedSha256 = ''
+    [Parameter(Mandatory)][string]$Publisher
   )
-  if (-not (Test-Path -LiteralPath $Path)) {
-    throw "Downloaded file not found for verification: $Path"
-  }
-  if ($ExpectedSha256) {
-    $actualHash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    if ($actualHash -ne $ExpectedSha256.ToUpperInvariant()) {
-      try { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue } catch {}
-      throw "SHA256 mismatch for downloaded file: $([IO.Path]::GetFileName($Path))"
-    }
-  }
+  $name = [IO.Path]::GetFileName($Path)
   $sig = Get-AuthenticodeSignature -LiteralPath $Path
   if ($sig.Status -ne 'Valid') {
-    try { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue } catch {}
-    throw "Authenticode signature is invalid for $([IO.Path]::GetFileName($Path)): $($sig.Status)"
+    throw "Authenticode signature is invalid for ${name}: $($sig.Status)"
   }
-  $subject = ''
-  if ($sig.SignerCertificate) { $subject = [string]$sig.SignerCertificate.Subject }
-  $matched = $false
-  foreach ($pat in $SignerPatterns) {
-    if ($subject -like "*$pat*") { $matched = $true; break }
-  }
-  if (-not $matched) {
-    try { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue } catch {}
-    throw "Unexpected signer for $([IO.Path]::GetFileName($Path))."
-  }
-  Write-Log "Verified executable signature: $([IO.Path]::GetFileName($Path))" 'OK'
+  # Для WindowsDesktop Runtime CN может быть «.NET», издатель указан в поле O.
+  if (-not $sig.SignerCertificate) { throw "Missing signer for $name." }
+  $subject = $sig.SignerCertificate.SubjectName.Decode('UseNewLines')
+  $fields = $subject -split '\r?\n' | ForEach-Object { $_.Trim() }
+  if ($fields -notcontains "O=$Publisher") { throw "Unexpected signer for $name." }
+  Write-Log "Verified executable signature: $name" 'OK'
 }
 
 function Install-MpvNetSetup {
-  param([string]$SetupExe, [bool]$UseDispatcher = $true)
+  param([string]$SetupExe)
   Write-Log "Установка mpv.net системно: $SetupExe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS"
   # Inno Setup: системная установка = /ALLUSERS, требует админа
   $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS'
   $p = [Diagnostics.Process]::Start($SetupExe, $arguments)
-  if ($UseDispatcher) { $code = Invoke-ProcessWait $p } else { $code = Invoke-ProcessWaitSilent $p }
+  try { $code = Invoke-ProcessWait $p } finally { $p.Dispose() }
   Write-Log "mpv.net setup exit code: $code"
   if ($code -ne 0) { throw "Установщик mpv.net вернул код $code" }
 }
 
 function Install-DotnetRuntime {
-  param([string]$InstallerExe, [bool]$UseDispatcher = $true)
+  param([string]$InstallerExe)
   Write-Log "Установка .NET Runtime: $InstallerExe /install /quiet /norestart"
   $p = [Diagnostics.Process]::Start($InstallerExe, '/install /quiet /norestart')
-  if ($UseDispatcher) { $code = Invoke-ProcessWait $p } else { $code = Invoke-ProcessWaitSilent $p }
+  try { $code = Invoke-ProcessWait $p } finally { $p.Dispose() }
   Write-Log "dotnet runtime exit code: $code"
   # dotnet installer: 0 = ok, 3010 = ok, нужен ребут (подавляем /norestart, считаем успехом)
   if ($code -notin @(0, 3010)) { throw "Установщик .NET вернул код $code" }
@@ -876,57 +850,124 @@ function Expand-ZipFileSafe {
 function Install-AnimePreset {
   param(
     [ValidateSet('Low','High')][string]$Which,
+    [Parameter(Mandatory)][string]$ConfigDir,
     [int]$BarMin = 0,
     [int]$BarMax = 100
   )
-  $dest = [System.IO.Path]::GetFullPath($Script:Cfg.ConfigDir)
-  $safeAppData = Resolve-SafeTargetAppData -Path $Script:TargetAppData
-  $expectedDest = [System.IO.Path]::GetFullPath((Join-Path $safeAppData 'mpv.net'))
-  if (-not $dest.Equals($expectedDest, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Refusing to install preset into unexpected destination: $dest"
-  }
-  if (-not (Test-Path -LiteralPath $dest)) { New-Item -Path $dest -ItemType Directory -Force | Out-Null }
-  # shaders подпапка (архивы Tama47 уже содержат shaders/, но гарантируем наличие)
-  $shDir = Join-Path $dest 'shaders'
-  if (-not (Test-Path -LiteralPath $shDir)) { New-Item -Path $shDir -ItemType Directory -Force | Out-Null }
-
-  $url = if ($Which -eq 'Low') { $Script:Cfg.AnimeLowUrl } else { $Script:Cfg.AnimeHighUrl }
+  $presetSource = $Script:Cfg.AnimePresets[$Which]
   $work = New-TempDir
   $zip = Join-Path $work ("Anime4K_$Which.zip")
   $tmp = Join-Path $work 'extract'
   try {
-    # Всегда потоковый загрузчик: Invoke-WebRequest на 5.1 и медленнее, и буферизует файл целиком
-    $bar = $null
-    $status = $null
-    if ($Script:Bar -and $Script:LblStatus) { $bar = $Script:Bar; $status = $Script:LblStatus }
-    Invoke-DownloadFile -Url $url -Dest $zip -Bar $bar -StatusLabel $status -BarMin $BarMin -BarMax $BarMax
+    Invoke-DownloadFile -Url $presetSource.Url -Dest $zip -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin $BarMin -BarMax $BarMax
+    Assert-FileHash -Path $zip -Expected $presetSource.Sha256
 
     New-Item -Path $tmp -ItemType Directory -Force | Out-Null
-    Write-Log "Распаковка $zip -> $tmp (перезапись молча)"
+    Write-Log "Распаковка $zip -> $tmp"
     Expand-ZipFileSafe -ZipPath $zip -DestinationPath $tmp
 
-    # macOS-метаданные из архивов Tama47 mpv не нужны — вычищаем (__MACOSX, ._*, .DS_Store)
-    $macDir = Join-Path $tmp '__MACOSX'
-    if (Test-Path -LiteralPath $macDir) { Remove-Item -LiteralPath $macDir -Recurse -Force -ErrorAction SilentlyContinue }
-    Get-ChildItem -LiteralPath $tmp -Force -Recurse -File -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -like '._*' -or $_.Name -eq '.DS_Store' } |
-      Remove-Item -Force -ErrorAction SilentlyContinue
-    # Архивы могут лежать либо плоско (mpv.conf в корне),
-    # либо в одной вложенной папке — ищем реальный корень по mpv.conf
-    $source = $tmp
-    if (-not (Test-Path -LiteralPath (Join-Path $tmp 'mpv.conf'))) {
-      $sub = Get-ChildItem -LiteralPath $tmp -Directory | ForEach-Object {
-        if (Test-Path -LiteralPath (Join-Path $_.FullName 'mpv.conf')) { $_.FullName }
-      } | Select-Object -First 1
-      if ($sub) { $source = $sub }
-    }
-    Write-Log "Источник конфигов: $source"
-    Write-Log "Копирование в $dest с перезаписью (порядок шейдеров — как в mpv.conf из архива)"
-    Copy-Item (Join-Path $source '*') -Destination $dest -Recurse -Force
+    # Принимаем плоскую раскладку или один каталог-обёртку. Системные файлы macOS не копируем.
+    $roots = @($tmp; Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -ExpandProperty FullName)
+    $sources = @($roots | Where-Object { [IO.File]::Exists((Join-Path $_ 'mpv.conf')) })
+    if ($sources.Count -ne 1) { throw 'В архиве пресета должен быть один mpv.conf.' }
+    $source = $sources[0]
+    $layout = Read-AnimePreset $source
+    if ($layout.State -ne $Which) { throw "В архиве нет полного пресета Anime4K $Which." }
+
+    # Кладём шейдеры до конфигов: конфиги начинают ссылаться на них только в конце.
+    $files = @($layout.Shaders | ForEach-Object { Join-Path 'shaders' $_.Name }) + @('input.conf', 'mpv.conf')
+    Write-Log "Копирование проверенного пресета в $ConfigDir"
+    Update-AnimePresetFiles -Source $source -Destination $ConfigDir -Files $files
+    $Script:AnimePresetCache = $null
+    Write-Log "Пресет $Which установлен в $ConfigDir" 'OK'
   } finally {
     try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch {}
   }
-  Write-Log "Пресет $Which установлен в $dest"
+}
+
+function Update-AnimePresetFiles {
+  param([string]$Source, [string]$Destination, [string[]]$Files)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $key = [IO.Path]::GetFullPath($Destination).TrimEnd('\').ToUpperInvariant()
+    $lockName = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '')
+  } finally { $sha.Dispose() }
+  $shDir = Join-Path $Destination 'shaders'
+  $work = Join-Path $Destination ('.Anime4K-' + [Guid]::NewGuid().ToString('N'))
+  $changes = New-Object 'Collections.Generic.List[hashtable]'
+  $keepBackup = $false
+  $destCreated = $false
+  $shadersCreated = $false
+  $committed = $false
+  $mutex = Enter-InstallMutex "Global\Anime4K-Preset-$lockName"
+  try {
+    foreach ($dir in @($Destination, $shDir)) {
+      if ([IO.Directory]::Exists($dir) -and ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Папка назначения не должна быть ссылкой: $dir"
+      }
+    }
+    if (-not [IO.Directory]::Exists($Destination)) {
+      [void][IO.Directory]::CreateDirectory($Destination)
+      $destCreated = $true
+    }
+    [void][IO.Directory]::CreateDirectory($work)
+    $backupDir = Join-Path $work 'backup'
+    [void][IO.Directory]::CreateDirectory($backupDir)
+
+    foreach ($relative in $Files) {
+      $name = [IO.Path]::GetFileName($relative)
+      $target = Join-Path $Destination $relative
+      if ([IO.Directory]::Exists($target) -or ([IO.File]::Exists($target) -and ([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "Вместо обычного файла найден каталог или ссылка: $target"
+      }
+      $stage = Join-Path $work $name
+      [IO.File]::Copy((Join-Path $Source $relative), $stage)
+      $changes.Add(@{ Target = $target; Stage = $stage; Backup = (Join-Path $backupDir $name); Added = $false })
+    }
+
+    if (-not [IO.Directory]::Exists($shDir)) {
+      [void][IO.Directory]::CreateDirectory($shDir)
+      $shadersCreated = $true
+    }
+    foreach ($change in $changes) {
+      if ([IO.File]::Exists($change.Target)) {
+        [IO.File]::Replace($change.Stage, $change.Target, $change.Backup)
+      } else {
+        [IO.File]::Move($change.Stage, $change.Target)
+        $change.Added = $true
+      }
+    }
+    $committed = $true
+  } catch {
+    $failure = $_
+    for ($i = $changes.Count - 1; $i -ge 0; $i--) {
+      $change = $changes[$i]
+      try {
+        if ([IO.File]::Exists($change.Backup)) {
+          if ([IO.File]::Exists($change.Target)) {
+            [IO.File]::Replace($change.Backup, $change.Target, [NullString]::Value)
+          } else {
+            [IO.File]::Move($change.Backup, $change.Target)
+          }
+        } elseif ($change.Added) {
+          [IO.File]::Delete($change.Target)
+        }
+      } catch {
+        $keepBackup = $true
+        Write-Log "Не удалось восстановить $($change.Target): $($_.Exception.Message)" 'ERROR'
+      }
+    }
+    if ($keepBackup) { throw "Не удалось полностью откатить установку: $($failure.Exception.Message). Резервные файлы: $backupDir" }
+    if ($shadersCreated) { try { [IO.Directory]::Delete($shDir) } catch {} }
+    throw $failure
+  } finally {
+    if (-not $keepBackup -and [IO.Directory]::Exists($work)) {
+      try { [IO.Directory]::Delete($work, $true) } catch { Write-Log "Не удалось очистить временную папку $work" 'WARN' }
+    }
+    if ($destCreated -and -not $committed) { try { [IO.Directory]::Delete($Destination) } catch {} }
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+  }
 }
 
 # ------------------------------------------------- Скроллбар (общий XAML) ---
@@ -1491,7 +1532,7 @@ $Script:MainXaml = @'
       </UniformGrid>
 
       <!-- Step 2: пресет -->
-      <TextBlock x:Name="txtStep2" Style="{StaticResource H2}" Text="Шаг 2 — Пресет Anime4K (папка %APPDATA%\mpv.net, перезапись молча)"/>
+      <TextBlock x:Name="txtStep2" Style="{StaticResource H2}" Text="Шаг 2 — Пресет Anime4K (активная папка конфигурации mpv.net)"/>
       <!-- Статус: какой пресет уже установлен (детект по mpv.conf/input.conf) -->
       <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
         <Ellipse x:Name="dotPreset" Width="12" Height="12" Fill="#8A8F9C" Margin="0,0,8,0" VerticalAlignment="Center"/>
@@ -1674,7 +1715,7 @@ $Script:AdvancedXaml = @'
         <Paragraph Margin="0,12,0,4"><Run FontSize="16" FontWeight="Bold" Foreground="#60CDFF" Text="4. Best practices и производительность"/></Paragraph>
         <Paragraph><Run Text="• Clamp_Highlights в начале почти всегда полезен. • Restore после апскейла = лучше перцептуально, но медленнее и возможны артефакты. • Шейдер после ×2-апскейла стоит ×4 времени: если до апскейла 10мс — после будет ~40мс; лечится вариантом на 2 ступени ниже (L→S). • На высоких разрешениях артефакты S/M-вариантов почти не видны — так можно снизить шум/нагрев GPU."/></Paragraph>
         <Paragraph><Run Text="Ориентир — уложиться в кадр: 24fps → 41мс, 30fps → 33мс, 60fps → 16мс. Проверка: профайлер mpv — Shift+I, затем 2 (верхний ряд). Если есть дропы — спускайтесь по вариантам CNN."/></Paragraph>
-        <Paragraph Foreground="#C7C7C7"><Run Text="Файлы лежат в %APPDATA%\mpv.net (mpv.conf, input.conf, shaders\). Открыть папку можно кнопкой в главном окне."/></Paragraph>
+        <Paragraph Foreground="#C7C7C7"><Run Text="Файлы лежат в активной папке mpv.net (по умолчанию %APPDATA%\mpv.net). Открыть её можно кнопкой в главном окне."/></Paragraph>
       </FlowDocument>
     </FlowDocumentScrollViewer>
   </Grid>
@@ -1773,7 +1814,7 @@ $Script:AdvancedXamlEn = @'
         <Paragraph Margin="0,12,0,4"><Run FontSize="16" FontWeight="Bold" Foreground="#60CDFF" Text="4. Best practices and performance"/></Paragraph>
         <Paragraph><Run Text="• Clamp_Highlights first is almost always worth it. • Restore after upscale = better perceptually, but slower and may add artifacts. • A shader after a x2 upscale costs x4 time: 10ms before upscale becomes ~40ms after; fix it with a variant two steps smaller (L→S). • At high resolutions S/M-variant artifacts are barely visible — use them to cut GPU noise/heat."/></Paragraph>
         <Paragraph><Run Text="Budget per frame: 24fps → 41ms, 30fps → 33ms, 60fps → 16ms. Check with the mpv profiler — Shift+I, then 2 (top row). If frames drop, step down the CNN variants."/></Paragraph>
-        <Paragraph Foreground="#C7C7C7"><Run Text="Files live in %APPDATA%\mpv.net (mpv.conf, input.conf, shaders\). Open the folder with the button in the main window."/></Paragraph>
+        <Paragraph Foreground="#C7C7C7"><Run Text="Files live in the active mpv.net config folder (%APPDATA%\mpv.net by default). Open it with the button in the main window."/></Paragraph>
       </FlowDocument>
     </FlowDocumentScrollViewer>
   </Grid>
@@ -1942,26 +1983,26 @@ $Script:T = @{
     MpvNotFound = 'Не найден — будет установлен системно (Program Files).'
     MpvSub      = 'Установщик: *-setup-x64.exe, ключи /VERYSILENT /ALLUSERS'
     DotNotFound = 'Не найден — будет установлен 10.0.13.'
-    Step2       = 'Шаг 2 — Пресет Anime4K (папка %APPDATA%\mpv.net, перезапись молча)'
+    Step2       = 'Шаг 2 — Пресет Anime4K (активная папка конфигурации mpv.net)'
     Selected    = 'ВЫБРАНО'
     NotSelected = 'НЕ ВЫБРАНО'
     LowDesc     = 'GTX 980, GTX 1060, RX 570. Быстрые шейдеры, меньше нагрузка.'
     HighDesc    = 'GTX 1080, RTX 2070/3060, RX 590, Vega 56, 5700XT, 6600XT.'
     ShaderNote  = 'Порядок и приоритет шейдеров берутся из mpv.conf внутри архива — скрипт их не переписывает, только копирует файлы с перезаписью.'
     PstNone     = 'Anime4K-шейдеры не установлены — будет развёрнут выбранный пресет.'
-    PstLow      = 'Уже установлен пресет Low-end GPU (определён по mpv.conf).'
-    PstHigh     = 'Уже установлен пресет High-end GPU (определён по mpv.conf).'
-    PstUnknown  = 'Установленные шейдеры не совпадают с шаблонами Low/High — mpv.conf мог быть изменён вручную.'
+    PstLow      = 'Уже установлен пресет Low-end GPU.'
+    PstHigh     = 'Уже установлен пресет High-end GPU.'
+    PstUnknown  = 'Пресет изменён или установлен не полностью.'
     PstLog      = 'Состояние шейдеров до установки: {0}'
     Step3       = 'Шаг 3 — Установка'
     PlanTitleInstall = 'Нужна установка'
     PlanTitleReady   = 'Всё уже установлено'
     PlanTitleSwitch  = 'Выбран другой пресет'
-    PlanTitleUnknown = 'Шейдеры изменены вручную'
+    PlanTitleUnknown = 'Пресет не распознан'
     PlanMissing      = 'Будет установлено: {0}.'
     PlanDeploy       = 'Пресет {0} будет развёрнут в mpv.net.'
     PlanSwitch       = 'Сейчас установлен {1}; будет развёрнут {0}.'
-    PlanUnknown      = 'Шейдеры изменены вручную; будет развёрнут пресет {0}.'
+    PlanUnknown      = 'Текущий пресет не распознан; будет развёрнут пресет {0}.'
     PlanUpdate       = 'Пресет {0} уже установлен — файлы будут перезаписаны свежей копией.'
     BtnInstallAll    = 'Установить всё'
     BtnInstallMissing = 'Установить недостающее'
@@ -1991,21 +2032,24 @@ $Script:T = @{
     AboutCopied = '✓ Номер скопирован'
     AboutThanks = 'Спасибо за поддержку!'
     AdminTitle  = 'Нужны права администратора'
-    AdminMsg    = "Для системной установки mpv.net и .NET Runtime нужны права администратора.`n`nПерезапустить скрипт с повышением?"
-    AdminStatus = 'Нужны права администратора. Перезапустите от имени администратора.'
+    AdminMsg    = "Для установки недостающих системных компонентов нужны права администратора. Пресет будет установлен для текущего пользователя.`n`nПродолжить с запросом UAC?"
+    AdminStatus = 'Установка системных компонентов не была запущена.'
     AdminLog    = 'Нет прав администратора — установка остановлена.'
-    AdminRestart = 'Перезапуск с правами администратора: текущее окно закрывается, установка продолжится в новом окне.'
-    NoSelfPath  = 'Не удалось определить путь к файлу скрипта, поэтому перезапуск невозможен. Запустите установщик как файл: powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1'
+    AdminInstalling = 'Установка системных компонентов с правами администратора…'
+    AdminFailed = 'Системная установка завершилась с кодом {0}. Подробности: Anime4K-SystemInstall.log в %TEMP% учётной записи администратора.'
+    NoSelfPath  = 'Не удалось определить путь к файлу скрипта. Запустите установщик как файл: powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1'
     StDetect    = 'Определение последней версии mpv.net…'
     StInstMpv   = 'Установка mpv.net системно (тихо)…'
+    MpvPostInstallMissing = 'mpv.net не найден после системной установки.'
     StDlNet     = 'Скачивание .NET Desktop Runtime 10.0.13…'
     StInstNet   = 'Установка .NET Runtime (тихо)…'
-    StPreset    = 'Установка пресета Anime4K ({0}) в %APPDATA%\mpv.net…'
+    NetPostInstallMissing = '.NET Desktop Runtime x64 не найден после установки.'
+    StPreset    = 'Установка пресета Anime4K ({0})…'
     StDone      = 'Готово. Пресет {0} в {1}. Ctrl+1/2/3 — режимы, Ctrl+4/5/6 — усиленные, Ctrl+0 — выкл.'
     DlProgress  = 'Скачивание…'
     DoneTitle   = 'Anime4K установлен'
     DoneHead    = 'Готово!'
-    DoneMsg     = "mpv.net установлен системно, .NET 10.0.13 проверен.`nПресет Anime4K ({0}) распакован в папку:"
+    DoneMsg     = "mpv.net и .NET Desktop Runtime готовы.`nПресет Anime4K ({0}) установлен в папку:"
     DoneHint    = "Порядок шейдеров — из mpv.conf архива.`nCtrl+1/2/3 — режимы A/B/C, Ctrl+4/5/6 — усиленные, Ctrl+0 — выключить."
     DlgOk       = 'Хорошо'
     BtnYes      = 'Да'
@@ -2023,7 +2067,6 @@ $Script:T = @{
     OpenLog     = 'Открыт установщик (WPF).'
     S1          = '[1/3] mpv.net…'
     S2          = '[2/3] .NET 10.0.13…'
-    S2has       = '  уже установлен: {0}'
     S3          = '[3/3] Anime4K пресет {0}…'
     Sdone       = 'Готово: {0}'
     SneedAdmin  = 'Silent-режим с системной установкой требует запуска от администратора.'
@@ -2040,26 +2083,26 @@ $Script:T = @{
     MpvNotFound = 'Not found — will be installed system-wide (Program Files).'
     MpvSub      = 'Installer: *-setup-x64.exe, flags /VERYSILENT /ALLUSERS'
     DotNotFound = 'Not found — 10.0.13 will be installed.'
-    Step2       = 'Step 2 — Anime4K preset (folder %APPDATA%\mpv.net, silent overwrite)'
+    Step2       = 'Step 2 — Anime4K preset (active mpv.net config folder)'
     Selected    = 'SELECTED'
     NotSelected = 'NOT SELECTED'
     LowDesc     = 'GTX 980, GTX 1060, RX 570. Fast shaders, lower GPU load.'
     HighDesc    = 'GTX 1080, RTX 2070/3060, RX 590, Vega 56, 5700XT, 6600XT.'
     ShaderNote  = 'Shader order and priority come from mpv.conf inside the archive — the script does not rewrite them, it only copies files with overwrite.'
     PstNone     = 'Anime4K shaders are not installed — the selected preset will be deployed.'
-    PstLow      = 'Already installed: Low-end GPU preset (detected via mpv.conf).'
-    PstHigh     = 'Already installed: High-end GPU preset (detected via mpv.conf).'
-    PstUnknown  = 'Installed shaders do not match the Low/High templates — mpv.conf may have been edited manually.'
+    PstLow      = 'Already installed: Low-end GPU preset.'
+    PstHigh     = 'Already installed: High-end GPU preset.'
+    PstUnknown  = 'The preset is modified or incomplete.'
     PstLog      = 'Shader state before install: {0}'
     Step3       = 'Step 3 — Install'
     PlanTitleInstall = 'Installation required'
     PlanTitleReady   = 'Everything is already installed'
     PlanTitleSwitch  = 'A different preset is selected'
-    PlanTitleUnknown = 'Shaders were modified manually'
+    PlanTitleUnknown = 'Unrecognized preset'
     PlanMissing      = 'Will be installed: {0}.'
     PlanDeploy       = 'Preset {0} will be deployed to mpv.net.'
     PlanSwitch       = 'Currently installed: {1}; will be deployed: {0}.'
-    PlanUnknown      = 'Shaders were modified manually; preset {0} will be deployed.'
+    PlanUnknown      = 'The current preset is unrecognized; preset {0} will be deployed.'
     PlanUpdate       = 'Preset {0} is already installed — files will be overwritten with a fresh copy.'
     BtnInstallAll    = 'Install all'
     BtnInstallMissing = 'Install missing'
@@ -2089,21 +2132,24 @@ $Script:T = @{
     AboutCopied = '✓ Number copied'
     AboutThanks = 'Thank you for your support!'
     AdminTitle  = 'Administrator rights required'
-    AdminMsg    = "System-wide install of mpv.net and .NET Runtime requires administrator rights.`n`nRelaunch the script elevated?"
-    AdminStatus = 'Administrator rights required. Please relaunch as administrator.'
+    AdminMsg    = "Installing missing system components requires administrator rights. The preset will be installed for the current user.`n`nContinue with UAC?"
+    AdminStatus = 'System component installation did not start.'
     AdminLog    = 'No administrator rights — install aborted.'
-    AdminRestart = 'Relaunching elevated: this window closes, the install continues in a new window.'
-    NoSelfPath  = 'Could not determine the script file path, so relaunch is impossible. Run the installer as a file: powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1'
+    AdminInstalling = 'Installing system components as administrator…'
+    AdminFailed = 'System installation exited with code {0}. See Anime4K-SystemInstall.log in %TEMP% for the administrator account.'
+    NoSelfPath  = 'Could not determine the script file path. Run the installer as a file: powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1'
     StDetect    = 'Resolving latest mpv.net version…'
     StInstMpv   = 'Installing mpv.net system-wide (silent)…'
+    MpvPostInstallMissing = 'mpv.net was not found after system installation.'
     StDlNet     = 'Downloading .NET Desktop Runtime 10.0.13…'
     StInstNet   = 'Installing .NET Runtime (silent)…'
-    StPreset    = 'Installing Anime4K preset ({0}) into %APPDATA%\mpv.net…'
+    NetPostInstallMissing = '.NET Desktop Runtime x64 was not found after installation.'
+    StPreset    = 'Installing Anime4K preset ({0})…'
     StDone      = 'Done. Preset {0} in {1}. Ctrl+1/2/3 — modes, Ctrl+4/5/6 — boost, Ctrl+0 — off.'
     DlProgress  = 'Downloading…'
     DoneTitle   = 'Anime4K installed'
     DoneHead    = 'Done!'
-    DoneMsg     = "mpv.net installed system-wide, .NET 10.0.13 checked.`nAnime4K preset ({0}) extracted to:"
+    DoneMsg     = "mpv.net and .NET Desktop Runtime are ready.`nAnime4K preset ({0}) was installed in:"
     DoneHint    = "Shader order — from the archive mpv.conf.`nCtrl+1/2/3 — modes A/B/C, Ctrl+4/5/6 — boost, Ctrl+0 — off."
     DlgOk       = 'OK'
     BtnYes      = 'Yes'
@@ -2121,7 +2167,6 @@ $Script:T = @{
     OpenLog     = 'Installer window opened (WPF).'
     S1          = '[1/3] mpv.net…'
     S2          = '[2/3] .NET 10.0.13…'
-    S2has       = '  already installed: {0}'
     S3          = '[3/3] Anime4K preset {0}…'
     Sdone       = 'Done: {0}'
     SneedAdmin  = 'Silent mode with system-wide install requires running as administrator.'
@@ -2816,7 +2861,7 @@ function Show-StyledDialog {
         $t.Add_Tick({
           $Script:DlgCopyTimer.Stop()
           $c2 = $Script:DlgWindow.FindName('dlgCopy')
-          if ($c2) { $c2.Content = [char]0x1F4CB; $c2.ToolTip = T CopyTip }
+          if ($c2) { $c2.Content = [char]::ConvertFromUtf32(0x1F4CB); $c2.ToolTip = T CopyTip }
         })
         $Script:DlgCopyTimer = $t
         $t.Start()
@@ -2829,7 +2874,15 @@ function Show-StyledDialog {
     if ($args[1].Key -eq [Windows.Input.Key]::Escape) { $Script:DlgWindow.Close() }
   })
   $w.Add_SourceInitialized({ [void](Enable-FluentChrome $Script:DlgWindow) })
-  $w.ShowDialog() | Out-Null
+  try {
+    $w.ShowDialog() | Out-Null
+  } finally {
+    if ($Script:DlgCopyTimer) {
+      $Script:DlgCopyTimer.Stop()
+      $Script:DlgCopyTimer = $null
+    }
+    $Script:DlgWindow = $null
+  }
 
   $r = $Script:DlgResult
   if (-not $r) { if ($SecondaryText) { return 'Secondary' } else { return 'Primary' } }
@@ -3122,9 +3175,53 @@ function Show-AboutWindow {
   $w.ShowDialog() | Out-Null
 }
 
+# ------------------------------------------------- Системные компоненты ---
+function Install-SystemComponents {
+  param([switch]$MpvNet, [switch]$Dotnet)
+  Assert-64BitWindows
+  if (-not (Test-IsAdmin)) { throw (T SneedAdmin) }
+
+  $mutex = Enter-InstallMutex 'Global\Anime4K-SystemComponents' -TimeoutSec 7200
+  $work = $null
+  try {
+    if ($MpvNet -and -not (Get-MpvNetStatus -SystemOnly).Installed) {
+      if ($Silent) { Write-Host (T S1) }
+      $work = New-TempDir
+      $latest = Get-LatestMpvSetupUrl
+      Write-Log ("mpv.net release: {0} / {1}" -f $latest.Tag, $latest.Name)
+      $setup = Join-Path $work $latest.Name
+      Invoke-DownloadFile -Url $latest.Url -Dest $setup -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 10 -BarMax 40
+      Assert-FileHash -Path $setup -Expected $latest.Sha256
+      if ($Script:LblStatus) { $Script:LblStatus.Text = T StInstMpv }
+      if ($Script:Bar) { $Script:Bar.IsIndeterminate = $true }
+      Install-MpvNetSetup -SetupExe $setup
+      if (-not (Get-MpvNetStatus -SystemOnly).Installed) { throw (T MpvPostInstallMissing) }
+    }
+    if ($Dotnet -and -not (Get-DotnetStatus -SystemOnly).Installed) {
+      if ($Silent) { Write-Host (T S2) }
+      if (-not $work) { $work = New-TempDir }
+      if ($Script:LblStatus) { $Script:LblStatus.Text = T StDlNet }
+      $installer = Join-Path $work ([IO.Path]::GetFileName($Script:Cfg.DotnetUrl))
+      Invoke-DownloadFile -Url $Script:Cfg.DotnetUrl -Dest $installer -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 60 -BarMax 70
+      Assert-FileHash -Path $installer -Expected $Script:Cfg.DotnetSha512 -Algorithm SHA512
+      Assert-TrustedExecutable -Path $installer -Publisher 'Microsoft Corporation'
+      if ($Script:LblStatus) { $Script:LblStatus.Text = T StInstNet }
+      if ($Script:Bar) { $Script:Bar.IsIndeterminate = $true }
+      Install-DotnetRuntime -InstallerExe $installer
+      if (-not (Get-DotnetStatus -SystemOnly).Installed) { throw (T NetPostInstallMissing) }
+    }
+  } finally {
+    if ($work) { try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch {} }
+    if ($Script:Bar) { $Script:Bar.IsIndeterminate = $false }
+    $Script:MpvStatusCache = $null
+    $Script:DotnetStatusCache = $null
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+  }
+}
+
 # ------------------------------------------------- Главная процедура установки (UI-поток) ---
 function Start-FullInstall {
-  if ($Script:Restarting) { return }  # новый экземпляр уже поднимается
   if ($Script:InstallRunning) { return }
   $which = if ($Script:RbLow.IsChecked) { 'Low' } else { 'High' }
   $Script:InstallRunning = $true
@@ -3137,110 +3234,58 @@ function Start-FullInstall {
   $Script:TxtInstallBtn.Text = T BtnInstalling
   $Script:Bar.IsIndeterminate = $false
   try { $Script:Bar.Foreground = $Script:Window.FindResource('B_Accent') } catch {}
-  $work = $null
   try {
     Assert-64BitWindows
-    if (-not (Test-IsAdmin)) {
-      # Уже перезапускались с повышением, но прав нет — окна больше не плодим
-      if ($Elevated) {
-        Write-Log $(T AdminLog) 'WARN'
-        $Script:LblStatus.Text = T AdminStatus
-        [void](Show-StyledDialog -Title (T AdminTitle) -Heading (T AdminTitle) `
-          -Message (T AdminStatus) -Kind Warning -PrimaryText (T DlgOk))
-        return
-      }
-      $r = Show-StyledDialog -Title (T AdminTitle) -Heading (T AdminTitle) `
-        -Message (T AdminMsg) -Kind Warning -PrimaryText (T BtnYes) -SecondaryText (T BtnNo)
-      if ($r -eq 'Primary') {
-        # Запуск вида irm ... | iex: файла на диске нет, перезапускать нечего
-        if (-not (Get-SelfPath)) {
-          Write-Log $(T NoSelfPath) 'ERROR'
-          $Script:LblStatus.Text = T AdminStatus
-          [void](Show-StyledDialog -Title (T AdminTitle) -Heading (T AdminTitle) `
-            -Message (T NoSelfPath) -Kind Error -PrimaryText (T DlgOk))
-          return
-        }
-        try {
-          [void](Restart-Self -Elevated -Preset $which)
-          $Script:Restarting = $true
-          Write-Log $(T AdminRestart) 'WARN'
-          # Старый (непривилегированный) экземпляр закрываем: иначе рядом с новым
-          # окном висит его окно и консоль, а клик по кнопке поднимает ещё один процесс
-          $Script:Window.Close()
-          return
-        } catch {
-          # UAC отклонён / запуск не удался — продолжаем работать в этом же окне
-          Write-Log ("Elevation failed: {0}" -f $_.Exception.Message) 'ERROR'
-          $Script:LblStatus.Text = T AdminStatus
-          return
-        }
-      }
-      Write-Log $(T AdminLog) 'WARN'
-      $Script:LblStatus.Text = T AdminStatus
-      return
-    }
-
     $Script:Bar.Value = 5
     $Script:LblStatus.Text = T StDetect
     Write-Log $(T StartLog)
-    $work = New-TempDir
-
-    # --- mpv.net: ставим только если не найден (как .NET) ---
     $mpv = Get-MpvNetStatus -Force
-    if ($mpv.Installed) {
-      Write-Log ($(T MpvHas) -f $mpv.Version, $mpv.Exe)
-      $Script:Bar.Value = 55
-    } else {
-      $latest = Get-LatestMpvSetupUrl
-      Write-Log ("Latest mpv.net: {0} / {1}" -f $latest.Tag, $latest.Name)
-      $Script:LblStatus.Text = T StDetect
-      $Script:Bar.Value = 10
-      $setup = Join-Path $work $latest.Name
-      Invoke-DownloadFile -Url $latest.Url -Dest $setup -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 10 -BarMax 40
-      Assert-TrustedExecutable -Path $setup -SignerPatterns @('Frank Skare')
-      $Script:LblStatus.Text = T StInstMpv
-      $Script:Bar.Value = 45
-      $Script:Bar.IsIndeterminate = $true
-      Install-MpvNetSetup -SetupExe $setup -UseDispatcher $true
-      $Script:Bar.IsIndeterminate = $false
-      $Script:Bar.Value = 55
-      $Script:MpvStatusCache = $null
-    }
-
-    # --- .NET ---
     $dn = Get-DotnetStatus -Force
-    if (-not $dn.Installed) {
-      $Script:LblStatus.Text = T StDlNet
-      $Script:Bar.Value = 60
-      $nd = Join-Path $work ([IO.Path]::GetFileName($Script:Cfg.DotnetUrl))
-      Invoke-DownloadFile -Url $Script:Cfg.DotnetUrl -Dest $nd -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 60 -BarMax 70
-      Assert-TrustedExecutable -Path $nd -SignerPatterns @('Microsoft Corporation')
-      $Script:LblStatus.Text = T StInstNet
-      $Script:Bar.IsIndeterminate = $true
-      Install-DotnetRuntime -InstallerExe $nd -UseDispatcher $true
-      $Script:Bar.IsIndeterminate = $false
-      $Script:Bar.Value = 75
-      $Script:DotnetStatusCache = $null
-    } else {
-      Write-Log ($(T NetHas) -f $dn.Detail)
+    if ($mpv.Installed) { Write-Log ($(T MpvHas) -f $mpv.Version, $mpv.Exe) }
+    if ($dn.Installed) { Write-Log ($(T NetHas) -f $dn.Detail) }
+
+    if (-not $mpv.Installed -or -not $dn.Installed) {
+      if (Test-IsAdmin) {
+        Install-SystemComponents -MpvNet:(-not $mpv.Installed) -Dotnet:(-not $dn.Installed)
+      } else {
+        $r = Show-StyledDialog -Title (T AdminTitle) -Heading (T AdminTitle) `
+          -Message (T AdminMsg) -Kind Warning -PrimaryText (T BtnYes) -SecondaryText (T BtnNo)
+        if ($r -ne 'Primary') {
+          Write-Log (T AdminLog) 'WARN'
+          $Script:LblStatus.Text = T AdminStatus
+          return
+        }
+        $components = if ($mpv.Installed) { 'Dotnet' } elseif ($dn.Installed) { 'MpvNet' } else { 'Both' }
+        $Script:LblStatus.Text = T AdminInstalling
+        $Script:Bar.IsIndeterminate = $true
+        Write-Log (T AdminInstalling)
+        $p = Start-InstallerProcess -SystemComponents $components
+        try { $code = Invoke-ProcessWait -Proc $p -TimeoutSec 14400 }
+        finally {
+          $p.Dispose()
+          $Script:Bar.IsIndeterminate = $false
+          $Script:MpvStatusCache = $null
+          $Script:DotnetStatusCache = $null
+        }
+        if ($code -ne 0) { throw ((T AdminFailed) -f $code) }
+      }
+      $mpv = Get-MpvNetStatus -Force
+      if (-not $mpv.Installed) { throw (T MpvPostInstallMissing) }
     }
 
-    # --- Anime4K пресет ---
     $prev = Get-AnimePresetStatus -Force
     Write-Log ($(T PstLog) -f (Get-PresetStateText $prev))
     $Script:LblStatus.Text = $(T StPreset) -f $which
     $Script:Bar.Value = 80
-    Install-AnimePreset -Which $which -BarMin 80 -BarMax 93
-    $Script:AnimePresetCache = $null
-    $Script:Bar.Value = 95
+    $dir = $prev.Path
+    Install-AnimePreset -Which $which -ConfigDir $dir -BarMin 80 -BarMax 93
 
-    Update-StatusUI
     $Script:Bar.Value = 100
     try { $Script:Bar.Foreground = $Script:Window.FindResource('B_Success') } catch {}
-    $Script:LblStatus.Text = $(T StDone) -f $which, $Script:Cfg.ConfigDir
+    $Script:LblStatus.Text = $(T StDone) -f $which, $dir
     Write-Log $(T DoneLog)
     [void](Show-StyledDialog -Title (T DoneTitle) -Heading (T DoneHead) -Kind Success `
-      -Message ((T DoneMsg) -f $which) -Path $Script:Cfg.ConfigDir -Hint (T DoneHint) `
+      -Message ((T DoneMsg) -f $which) -Path $dir -Hint (T DoneHint) `
       -PrimaryText (T DlgOk))
   } catch {
     $msg = $_.Exception.Message
@@ -3253,20 +3298,13 @@ function Start-FullInstall {
       -Message ((T ErrMsg) -f $msg) -PathLabel (T ErrLogLabel) -Path $Script:Cfg.LogFile `
       -PrimaryText (T DlgOk))
   } finally {
-    if ($work) {
-      try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-    }
     $Script:InstallRunning = $false
     $Script:Bar.IsIndeterminate = $false
-    # при перезапуске кнопку не возвращаем: окно уже закрывается
-    if (-not $Script:Restarting) {
-      $Script:RbLow.IsEnabled  = $true
-      $Script:RbHigh.IsEnabled = $true
-      $Script:BtnInstall.IsEnabled = $true
-      if ($Script:BtnRecheck) { $Script:BtnRecheck.IsEnabled = $true }
-      # Кнопка снова показывает реальный план: после установки это «Обновить пресет»
-      Update-InstallAction
-    }
+    $Script:RbLow.IsEnabled  = $true
+    $Script:RbHigh.IsEnabled = $true
+    $Script:BtnInstall.IsEnabled = $true
+    if ($Script:BtnRecheck) { $Script:BtnRecheck.IsEnabled = $true }
+    Update-StatusUI -Force
   }
 }
 
@@ -3274,47 +3312,40 @@ function Start-FullInstall {
 function Start-SilentInstall {
   Assert-64BitWindows
   if (-not (Test-IsAdmin)) { throw $(T SneedAdmin) }
-  $work = $null
-  try {
-    $work = New-TempDir
-
-    # mpv.net: ставим только если не найден — как .NET ниже
+  $mpv = Get-MpvNetStatus -Force
+  $dn = Get-DotnetStatus -Force
+  if ($mpv.Installed) { Write-Host ($(T MpvHas) -f $mpv.Version, $mpv.Exe) }
+  if ($dn.Installed) { Write-Host ($(T NetHas) -f $dn.Detail) }
+  if (-not $mpv.Installed -or -not $dn.Installed) {
+    Install-SystemComponents -MpvNet:(-not $mpv.Installed) -Dotnet:(-not $dn.Installed)
     $mpv = Get-MpvNetStatus -Force
-    if ($mpv.Installed) {
-      Write-Host ($(T MpvHas) -f $mpv.Version, $mpv.Exe)
-    } else {
-      Write-Host $(T S1)
-      $latest = Get-LatestMpvSetupUrl
-      $setup = Join-Path $work $latest.Name
-      Invoke-DownloadFile -Url $latest.Url -Dest $setup
-      Assert-TrustedExecutable -Path $setup -SignerPatterns @('Frank Skare')
-      Install-MpvNetSetup -SetupExe $setup -UseDispatcher $false
-    }
-
-    Write-Host $(T S2)
-    $dn = Get-DotnetStatus -Force
-    if (-not $dn.Installed) {
-      $nd = Join-Path $work ([IO.Path]::GetFileName($Script:Cfg.DotnetUrl))
-      Invoke-DownloadFile -Url $Script:Cfg.DotnetUrl -Dest $nd
-      Assert-TrustedExecutable -Path $nd -SignerPatterns @('Microsoft Corporation')
-      Install-DotnetRuntime -InstallerExe $nd -UseDispatcher $false
-    } else { Write-Host ($(T S2has) -f $dn.Detail) }
-
-    Write-Host ($(T S3) -f $Preset)
-    Install-AnimePreset -Which $Preset
-    Write-Host ($(T Sdone) -f $Script:Cfg.ConfigDir)
-  } finally {
-    if ($work) {
-      try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-    }
+    if (-not $mpv.Installed) { throw (T MpvPostInstallMissing) }
   }
+  $dir = Get-MpvNetConfigDir $mpv
+  Write-Host ($(T S3) -f $Preset)
+  Install-AnimePreset -Which $Preset -ConfigDir $dir
+  Write-Host ($(T Sdone) -f $dir)
 }
 
 # ------------------------------------------------- Точка входа ---
+if ($Elevated) {
+  try {
+    Install-SystemComponents -MpvNet:($SystemComponents -ne 'Dotnet') -Dotnet:($SystemComponents -ne 'MpvNet')
+    exit 0
+  } catch {
+    Write-Log $_.Exception.Message 'ERROR'
+    Write-Log $_.ScriptStackTrace 'ERROR'
+    exit 1
+  } finally { Close-LogWriter }
+}
+
 if ($Silent) {
   try {
-    if (-not $Script:HasHttpClient) { Write-Log 'System.Net.Http недоступен, используется fallback Invoke-WebRequest.' 'WARN' }
     Start-SilentInstall
+  } catch {
+    Write-Log $_.Exception.Message 'ERROR'
+    Write-Log $_.ScriptStackTrace 'ERROR'
+    throw
   } finally { Close-LogWriter }
   return
 }
@@ -3322,13 +3353,8 @@ if ($Silent) {
 # WPF требует STA
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
   Write-Host 'Перезапуск в STA-режиме для WPF…'
-  try {
-    # Отдельный STA-процесс в текущей консоли (см. Restart-Self): прежний вызов
-    # & powershell.exe ждал его и в хостах без консоли открывал второе окно
-    [void](Restart-Self -Preset $Preset)
-  } catch {
-    Write-Host $_.Exception.Message
-  }
+  $p = Start-InstallerProcess -Preset $Preset
+  $p.Dispose()
   return
 }
 
@@ -3389,18 +3415,16 @@ $Script:BtnInstall.Add_Click({ Start-FullInstall })
 $Script:Window.FindName('btnAdvanced').Add_Click({ Show-AdvancedWindow })
 $Script:Window.FindName('btnAbout').Add_Click({ Show-AboutWindow })
 $Script:Window.FindName('btnOpenConfig').Add_Click({
-  $d = [System.IO.Path]::GetFullPath($Script:Cfg.ConfigDir)
-  $cfgRoot = ([System.IO.Path]::GetFullPath($Script:TargetAppData)).TrimEnd('\') + '\'
-  $dNorm = $d.TrimEnd('\') + '\'
-  if (-not $dNorm.StartsWith($cfgRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-    Write-Log "Refusing to open unexpected config path: $d" 'ERROR'
-    return
+  try {
+    $d = Get-MpvNetConfigDir (Get-MpvNetStatus -Force)
+    [void][IO.Directory]::CreateDirectory($d)
+    $explorer = Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe'
+    Start-Process -FilePath $explorer -ArgumentList (ConvertTo-ProcessArgument $d)
+  } catch {
+    Write-Log $_.Exception.Message 'ERROR'
   }
-  if (-not (Test-Path -LiteralPath $d)) { New-Item -Path $d -ItemType Directory -Force | Out-Null }
-  Start-Process -FilePath explorer.exe -ArgumentList (ConvertTo-ProcessArgument $d)
 })
 
-if (-not $Script:HasHttpClient) { Write-Log 'System.Net.Http недоступен, используется fallback Invoke-WebRequest.' 'WARN' }
 Write-Log $(T OpenLog)
 # Перевод и первый детект — только после появления окна: иначе старт визуально
 # висит, пока сканируется реестр и (в fallback) запускается dotnet.
@@ -3412,7 +3436,7 @@ $Script:Window.Add_SourceInitialized({ [void](Enable-FluentChrome $Script:Window
 # Во время установки не даём закрыть окно: код продолжит работать с уже
 # уничтоженными контролами.
 $Script:Window.Add_Closing({
-  if ($Script:InstallRunning -and -not $Script:Restarting) { $args[1].Cancel = $true }
+  if ($Script:InstallRunning) { $args[1].Cancel = $true }
 })
 try {
   [void]$Script:Window.ShowDialog()
