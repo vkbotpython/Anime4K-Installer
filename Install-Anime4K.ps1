@@ -768,7 +768,7 @@ function Assert-FileHash {
 function Assert-TrustedExecutable {
   param(
     [Parameter(Mandatory)][string]$Path,
-    [Parameter(Mandatory)][string]$Publisher
+    [Parameter(Mandatory)][string[]]$Publisher
   )
   $name = [IO.Path]::GetFileName($Path)
   $sig = Get-AuthenticodeSignature -LiteralPath $Path
@@ -776,10 +776,19 @@ function Assert-TrustedExecutable {
     throw "Authenticode signature is invalid for ${name}: $($sig.Status)"
   }
   # Для WindowsDesktop Runtime CN может быть «.NET», издатель указан в поле O.
+  # Для mpv.net издатель зависит от сертификата релиза, поэтому проверяем
+  # вхождение ожидаемого идентификатора в поля субъекта/полное имя субъекта.
   if (-not $sig.SignerCertificate) { throw "Missing signer for $name." }
-  $subject = $sig.SignerCertificate.SubjectName.Decode('UseNewLines')
-  $fields = $subject -split '\r?\n' | ForEach-Object { $_.Trim() }
-  if ($fields -notcontains "O=$Publisher") { throw "Unexpected signer for $name." }
+  $subject = $sig.SignerCertificate.SubjectName.Name
+  $subjectLines = $sig.SignerCertificate.SubjectName.Decode('UseNewLines') -split '\r?\n' | ForEach-Object { $_.Trim() }
+  $match = $false
+  foreach ($p in $Publisher) {
+    if ($subjectLines -contains "O=$p" -or $subjectLines -contains "CN=$p" -or $subject -like "*$p*") {
+      $match = $true
+      break
+    }
+  }
+  if (-not $match) { throw "Unexpected signer for ${name}: $subject" }
   Write-Log "Verified executable signature: $name" 'OK'
 }
 
@@ -2035,6 +2044,7 @@ $Script:T = @{
     AdminMsg    = "Для установки недостающих системных компонентов нужны права администратора. Пресет будет установлен для текущего пользователя.`n`nПродолжить с запросом UAC?"
     AdminStatus = 'Установка системных компонентов не была запущена.'
     AdminLog    = 'Нет прав администратора — установка остановлена.'
+    AdminCanceled = 'Запрос прав администратора был отменён. Системные компоненты не устанавливались.'
     AdminInstalling = 'Установка системных компонентов с правами администратора…'
     AdminFailed = 'Системная установка завершилась с кодом {0}. Подробности: Anime4K-SystemInstall.log в %TEMP% учётной записи администратора.'
     NoSelfPath  = 'Не удалось определить путь к файлу скрипта. Запустите установщик как файл: powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1'
@@ -2135,6 +2145,7 @@ $Script:T = @{
     AdminMsg    = "Installing missing system components requires administrator rights. The preset will be installed for the current user.`n`nContinue with UAC?"
     AdminStatus = 'System component installation did not start.'
     AdminLog    = 'No administrator rights — install aborted.'
+    AdminCanceled = 'Administrator elevation request was canceled. System components were not installed.'
     AdminInstalling = 'Installing system components as administrator…'
     AdminFailed = 'System installation exited with code {0}. See Anime4K-SystemInstall.log in %TEMP% for the administrator account.'
     NoSelfPath  = 'Could not determine the script file path. Run the installer as a file: powershell -ExecutionPolicy Bypass -STA -File .\Install-Anime4K.ps1'
@@ -3192,6 +3203,7 @@ function Install-SystemComponents {
       $setup = Join-Path $work $latest.Name
       Invoke-DownloadFile -Url $latest.Url -Dest $setup -Bar $Script:Bar -StatusLabel $Script:LblStatus -BarMin 10 -BarMax 40
       Assert-FileHash -Path $setup -Expected $latest.Sha256
+      Assert-TrustedExecutable -Path $setup -Publisher @('Frank Skare', 'stax76', 'Open Source Developer, Frank Skare')
       if ($Script:LblStatus) { $Script:LblStatus.Text = T StInstMpv }
       if ($Script:Bar) { $Script:Bar.IsIndeterminate = $true }
       Install-MpvNetSetup -SetupExe $setup
@@ -3259,7 +3271,20 @@ function Start-FullInstall {
         $Script:LblStatus.Text = T AdminInstalling
         $Script:Bar.IsIndeterminate = $true
         Write-Log (T AdminInstalling)
-        $p = Start-InstallerProcess -SystemComponents $components
+        try {
+          $p = Start-InstallerProcess -SystemComponents $components
+        } catch {
+          $nativeCode = 0
+          $ex = $_.Exception
+          if ($ex -is [System.ComponentModel.Win32Exception]) { $nativeCode = [int]$ex.NativeErrorCode }
+          elseif ($ex.InnerException -is [System.ComponentModel.Win32Exception]) { $nativeCode = [int]$ex.InnerException.NativeErrorCode }
+          if ($nativeCode -eq 1223) {
+            Write-Log (T AdminCanceled) 'WARN'
+            $Script:LblStatus.Text = T AdminCanceled
+            return
+          }
+          throw
+        }
         try { $code = Invoke-ProcessWait -Proc $p -TimeoutSec 14400 }
         finally {
           $p.Dispose()
@@ -3270,7 +3295,9 @@ function Start-FullInstall {
         if ($code -ne 0) { throw ((T AdminFailed) -f $code) }
       }
       $mpv = Get-MpvNetStatus -Force
+      $dn = Get-DotnetStatus -Force
       if (-not $mpv.Installed) { throw (T MpvPostInstallMissing) }
+      if (-not $dn.Installed) { throw (T NetPostInstallMissing) }
     }
 
     $prev = Get-AnimePresetStatus -Force
@@ -3319,7 +3346,9 @@ function Start-SilentInstall {
   if (-not $mpv.Installed -or -not $dn.Installed) {
     Install-SystemComponents -MpvNet:(-not $mpv.Installed) -Dotnet:(-not $dn.Installed)
     $mpv = Get-MpvNetStatus -Force
+    $dn = Get-DotnetStatus -Force
     if (-not $mpv.Installed) { throw (T MpvPostInstallMissing) }
+    if (-not $dn.Installed) { throw (T NetPostInstallMissing) }
   }
   $dir = Get-MpvNetConfigDir $mpv
   Write-Host ($(T S3) -f $Preset)
