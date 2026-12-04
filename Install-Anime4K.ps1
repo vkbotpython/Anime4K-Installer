@@ -856,6 +856,13 @@ function Expand-ZipFileSafe {
   }
 }
 
+function Assert-MpvNetNotRunning {
+  $procs = @(Get-Process -Name 'mpvnet' -ErrorAction SilentlyContinue)
+  if ($procs.Count -gt 0) {
+    throw (T MpvRunning)
+  }
+}
+
 function Install-AnimePreset {
   param(
     [ValidateSet('Low','High')][string]$Which,
@@ -863,6 +870,7 @@ function Install-AnimePreset {
     [int]$BarMin = 0,
     [int]$BarMax = 100
   )
+  Assert-MpvNetNotRunning
   $presetSource = $Script:Cfg.AnimePresets[$Which]
   $work = New-TempDir
   $zip = Join-Path $work ("Anime4K_$Which.zip")
@@ -2051,6 +2059,7 @@ $Script:T = @{
     StDetect    = 'Определение последней версии mpv.net…'
     StInstMpv   = 'Установка mpv.net системно (тихо)…'
     MpvPostInstallMissing = 'mpv.net не найден после системной установки.'
+    MpvRunning  = 'mpv.net сейчас запущен. Закройте mpv.net и повторите установку пресета.'
     StDlNet     = 'Скачивание .NET Desktop Runtime 10.0.13…'
     StInstNet   = 'Установка .NET Runtime (тихо)…'
     NetPostInstallMissing = '.NET Desktop Runtime x64 не найден после установки.'
@@ -2152,6 +2161,7 @@ $Script:T = @{
     StDetect    = 'Resolving latest mpv.net version…'
     StInstMpv   = 'Installing mpv.net system-wide (silent)…'
     MpvPostInstallMissing = 'mpv.net was not found after system installation.'
+    MpvRunning  = 'mpv.net is currently running. Close mpv.net and try installing the preset again.'
     StDlNet     = 'Downloading .NET Desktop Runtime 10.0.13…'
     StInstNet   = 'Installing .NET Runtime (silent)…'
     NetPostInstallMissing = '.NET Desktop Runtime x64 was not found after installation.'
@@ -3302,9 +3312,10 @@ function Start-FullInstall {
 
     $prev = Get-AnimePresetStatus -Force
     Write-Log ($(T PstLog) -f (Get-PresetStateText $prev))
+    $dir = $prev.Path
+    Assert-MpvNetNotRunning
     $Script:LblStatus.Text = $(T StPreset) -f $which
     $Script:Bar.Value = 80
-    $dir = $prev.Path
     Install-AnimePreset -Which $which -ConfigDir $dir -BarMin 80 -BarMax 93
 
     $Script:Bar.Value = 100
@@ -3351,6 +3362,7 @@ function Start-SilentInstall {
     if (-not $dn.Installed) { throw (T NetPostInstallMissing) }
   }
   $dir = Get-MpvNetConfigDir $mpv
+  Assert-MpvNetNotRunning
   Write-Host ($(T S3) -f $Preset)
   Install-AnimePreset -Which $Preset -ConfigDir $dir
   Write-Host ($(T Sdone) -f $dir)
