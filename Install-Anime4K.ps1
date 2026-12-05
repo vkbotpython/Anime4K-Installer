@@ -60,27 +60,29 @@ function ConvertTo-ProcessArgument {
 function Resolve-SafeTargetAppData {
   param([string]$Path)
   $raw = if ([string]::IsNullOrWhiteSpace($Path)) { $env:APPDATA } else { $Path }
-  if ([string]::IsNullOrWhiteSpace($raw)) { throw 'TargetAppData is empty and %APPDATA% is unavailable.' }
-  if ($raw.IndexOf([char]34) -ge 0) { throw 'Invalid TargetAppData: quotes are not allowed.' }
+  if ([string]::IsNullOrWhiteSpace($raw)) { throw (T TadEmpty) }
+  if ($raw.IndexOf([char]34) -ge 0) { throw (T TadQuotes) }
   foreach ($ch in $raw.ToCharArray()) {
-    if ([int][char]$ch -lt 32) { throw 'Invalid TargetAppData: control characters are not allowed.' }
+    if ([int][char]$ch -lt 32) { throw (T TadControl) }
   }
-  if ($raw -match '^\\\\[?]\\') { throw 'Invalid TargetAppData: extended-length paths are not allowed.' }
-  if ($raw -match '^\\\\') { throw 'Invalid TargetAppData: UNC paths are not allowed.' }
-  if ($raw -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid TargetAppData: path must be absolute.' }
+  if ($raw -match '^\\\\[?]\\') { throw (T TadExtended) }
+  if ($raw -match '^\\\\') { throw (T TadUnc) }
+  if ($raw -notmatch '^[A-Za-z]:[\\/]') { throw (T TadRelative) }
   $full = [System.IO.Path]::GetFullPath($raw)
   $root = [System.IO.Path]::GetPathRoot($full)
-  if ($root -notmatch '^[A-Za-z]:\\$') { throw 'Invalid TargetAppData: only local drive paths are allowed.' }
+  if ($root -notmatch '^[A-Za-z]:\\$') { throw (T TadLocalDrive) }
   $expectedAppData = if ($env:APPDATA) { [System.IO.Path]::GetFullPath($env:APPDATA).TrimEnd('\') } else { '' }
-  if (-not $expectedAppData) { throw 'APPDATA is unavailable; cannot validate TargetAppData.' }
+  if (-not $expectedAppData) { throw (T TadNoAppData) }
   if (-not $full.TrimEnd('\').Equals($expectedAppData, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Invalid TargetAppData: only the current user's APPDATA path is allowed."
+    throw (T TadOtherUser)
   }
   return $full
 }
 
 # ---------------------------------------------------------------- Config ---
-$Script:TargetAppData = if (-not $Elevated) { Resolve-SafeTargetAppData -Path $TargetAppData }
+# TargetAppData проверяется позже, после таблицы локализации T (см. ниже):
+# сообщения об ошибке должны быть на текущем языке.
+$Script:TargetAppData = $null
 $Script:Cfg = @{
   MpvPinnedVersion = 'v7.1.2.0'
   MpvPinnedUrl     = 'https://github.com/mpvnet-player/mpv.net/releases/download/v7.1.2.0/mpv.net-v7.1.2.0-setup-x64.exe'
@@ -228,10 +230,10 @@ function Wait-UiTask {
     [Threading.Tasks.Task]$Deadline = $null
   )
   if ($Deadline) {
-    if ($Deadline.IsCompleted) { throw 'Превышен таймаут загрузки.' }
+    if ($Deadline.IsCompleted) { throw (T ErrDownloadTimeout) }
     if (-not $Task.IsCompleted) {
       $completed = Wait-UiTask -Task ([Threading.Tasks.Task]::WhenAny([Threading.Tasks.Task[]]@($Task, $Deadline)))
-      if ($completed -eq $Deadline) { throw 'Превышен таймаут загрузки.' }
+      if ($completed -eq $Deadline) { throw (T ErrDownloadTimeout) }
     }
   }
   if ($Script:Window -and [Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA') {
@@ -296,7 +298,7 @@ function Test-IsAdmin {
 
 function Assert-64BitWindows {
   if (-not [Environment]::Is64BitOperatingSystem) {
-    throw 'Установщик требует 64-битную Windows.'
+    throw (T ErrNeed64Bit)
   }
 }
 
@@ -448,19 +450,31 @@ function Get-LatestMpvSetupUrl {
     $task = $client.GetStringAsync($Script:Cfg.MpvApiLatest)
     $json = Wait-UiTask $task
     $rel = $json | ConvertFrom-Json
-    $tag = [string]$rel.tag_name
+    # Свойства JSON проверяем через PSObject.Properties: под StrictMode
+    # обращение к отсутствующему полю бросает исключение.
+    $tagProp = if ($rel) { $rel.PSObject.Properties['tag_name'] } else { $null }
+    $tag = if ($tagProp) { [string]$tagProp.Value } else { '' }
     if ($tag -eq $pinned.Tag) { return $pinned }
     if ($tag -match '\Av[0-9]+(?:\.[0-9]+){2,3}\z') {
       $name = "mpv.net-$tag-setup-x64.exe"
       $url = "https://github.com/mpvnet-player/mpv.net/releases/download/$tag/$name"
-      $asset = $rel.assets | Where-Object { $_.name -ceq $name -and $_.browser_download_url -ceq $url } | Select-Object -First 1
-      if ($asset -and $asset.PSObject.Properties['digest'] -and $asset.digest -match '\Asha256:([0-9a-f]{64})\z') {
-        return @{ Url = $url; Tag = $tag; Name = $name; Sha256 = $Matches[1] }
+      $assetsProp = $rel.PSObject.Properties['assets']
+      $assets = if ($assetsProp -and $assetsProp.Value) { @($assetsProp.Value) } else { @() }
+      $asset = $assets | Where-Object {
+        $n = $_.PSObject.Properties['name']
+        $u = $_.PSObject.Properties['browser_download_url']
+        $n -and $u -and $n.Value -ceq $name -and $u.Value -ceq $url
+      } | Select-Object -First 1
+      if ($asset) {
+        $digestProp = $asset.PSObject.Properties['digest']
+        if ($digestProp -and $digestProp.Value -match '\Asha256:([0-9a-fA-F]{64})\z') {
+          return @{ Url = $url; Tag = $tag; Name = $name; Sha256 = $Matches[1] }
+        }
       }
     }
-    Write-Log 'В последнем релизе mpv.net нет подходящего x64-установщика с SHA-256; используется закреплённый релиз.' 'WARN'
+    Write-Log (T LogMpvNoAsset) 'WARN'
   } catch {
-    Write-Log "GitHub API недоступен, fallback на pinned: $($_.Exception.Message)" 'WARN'
+    Write-Log ((T LogMpvApiFallback) -f $_.Exception.Message) 'WARN'
   } finally {
     if ($client) { try { $client.Dispose() } catch {} }
     elseif ($handler) { $handler.Dispose() }
@@ -629,7 +643,7 @@ function Invoke-DownloadFile {
   try {
     if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force }
   } catch {}
-  Write-Log "Скачивание: $Url -> $Dest"
+  Write-Log ((T LogDownloading) -f $Url, $Dest)
 
   $attempts = 3
   for ($attempt = 1; $attempt -le $attempts; $attempt++) {
@@ -695,12 +709,12 @@ function Invoke-DownloadFile {
       }
 
       if ($total -gt 0 -and $got -ne $total) {
-        throw "Неполная загрузка: получено $got из $total байт."
+        throw ((T ErrIncompleteDownload) -f $got, $total)
       }
-      if ($got -eq 0) { throw 'Скачан пустой файл.' }
+      if ($got -eq 0) { throw (T ErrEmptyDownload) }
       $fs.Close(); $fs = $null
       if ($Bar) { $Bar.Value = $BarMax }
-      Write-Log "Скачано: $Dest"
+      Write-Log ((T LogDownloaded) -f $Dest)
       return
     } catch {
       $failure = $_
@@ -716,7 +730,7 @@ function Invoke-DownloadFile {
     }
     if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force }
     if ($attempt -ge $attempts) { throw $failure }
-    Write-Log "Ошибка скачивания (попытка $attempt из $attempts): $($failure.Exception.Message)" 'WARN'
+    Write-Log ((T LogDownloadRetry) -f $attempt, $attempts, $failure.Exception.Message) 'WARN'
     Wait-UiSlice -Milliseconds (500 * $attempt)
   }
 }
@@ -727,7 +741,7 @@ function Invoke-ProcessWait {
   while (-not $Proc.WaitForExit(100)) {
     if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
       try { $Proc.Kill() } catch {}
-      throw "Процесс превысил таймаут ${TimeoutSec}с: $($Proc.StartInfo.FileName)"
+      throw ((T ErrProcessTimeout) -f $TimeoutSec, $Proc.StartInfo.FileName)
     }
     Wait-UiSlice -Milliseconds 10
   }
@@ -745,7 +759,7 @@ function Enter-InstallMutex {
       if ($acquired) { return $mutex }
       Wait-UiSlice -Milliseconds 100
     } while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec)
-    throw 'Истекло время ожидания другой запущенной установки.'
+    throw (T ErrInstallBusy)
   } finally {
     if (-not $acquired) { $mutex.Dispose() }
   }
@@ -760,9 +774,9 @@ function Assert-FileHash {
   )
   $name = [IO.Path]::GetFileName($Path)
   if ((Get-FileHash -LiteralPath $Path -Algorithm $Algorithm).Hash -ne $Expected) {
-    throw "$Algorithm mismatch for downloaded file: $name"
+    throw ((T ErrHashMismatch) -f $Algorithm, $name)
   }
-  Write-Log "Verified ${Algorithm}: $name" 'OK'
+  Write-Log ((T LogHashVerified) -f $Algorithm, $name) 'OK'
 }
 
 function Assert-TrustedExecutable {
@@ -773,44 +787,58 @@ function Assert-TrustedExecutable {
   $name = [IO.Path]::GetFileName($Path)
   $sig = Get-AuthenticodeSignature -LiteralPath $Path
   if ($sig.Status -ne 'Valid') {
-    throw "Authenticode signature is invalid for ${name}: $($sig.Status)"
+    throw ((T ErrSignatureInvalid) -f $name, $sig.Status)
   }
   # Для WindowsDesktop Runtime CN может быть «.NET», издатель указан в поле O.
-  # Для mpv.net издатель зависит от сертификата релиза, поэтому проверяем
-  # вхождение ожидаемого идентификатора в поля субъекта/полное имя субъекта.
-  if (-not $sig.SignerCertificate) { throw "Missing signer for $name." }
+  # Для mpv.net издатель зависит от сертификата релиза, поэтому сверяем
+  # ожидаемый идентификатор с полями O/CN субъекта ТОЧНО (без -like).
+  if (-not $sig.SignerCertificate) { throw ((T ErrSignerMissing) -f $name) }
   $subject = $sig.SignerCertificate.SubjectName.Name
-  $subjectLines = $sig.SignerCertificate.SubjectName.Decode('UseNewLines') -split '\r?\n' | ForEach-Object { $_.Trim() }
-  $match = $false
-  foreach ($p in $Publisher) {
-    if ($subjectLines -contains "O=$p" -or $subjectLines -contains "CN=$p" -or $subject -like "*$p*") {
-      $match = $true
-      break
+  $subjectValues = @{}
+  foreach ($line in ($sig.SignerCertificate.SubjectName.Decode('UseNewLines') -split '\r?\n')) {
+    $entry = $line.Trim()
+    $eq = $entry.IndexOf('=')
+    if ($eq -le 0) { continue }
+    $field = $entry.Substring(0, $eq).Trim().ToUpperInvariant()
+    if ($field -notin @('O', 'CN')) { continue }
+    if (-not $subjectValues.ContainsKey($field)) {
+      $subjectValues[$field] = $entry.Substring($eq + 1).Trim()
     }
   }
-  if (-not $match) { throw "Unexpected signer for ${name}: $subject" }
-  Write-Log "Verified executable signature: $name" 'OK'
+  $match = $false
+  foreach ($p in $Publisher) {
+    foreach ($field in 'O', 'CN') {
+      if ($subjectValues.ContainsKey($field) -and
+          [string]::Equals($subjectValues[$field], $p, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $match = $true
+        break
+      }
+    }
+    if ($match) { break }
+  }
+  if (-not $match) { throw ((T ErrSignerUnexpected) -f $name, $subject, ($Publisher -join ', ')) }
+  Write-Log ((T LogSignatureVerified) -f $name) 'OK'
 }
 
 function Install-MpvNetSetup {
   param([string]$SetupExe)
-  Write-Log "Установка mpv.net системно: $SetupExe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS"
+  Write-Log ((T LogMpvInstall) -f $SetupExe)
   # Inno Setup: системная установка = /ALLUSERS, требует админа
   $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS'
   $p = [Diagnostics.Process]::Start($SetupExe, $arguments)
   try { $code = Invoke-ProcessWait $p } finally { $p.Dispose() }
-  Write-Log "mpv.net setup exit code: $code"
-  if ($code -ne 0) { throw "Установщик mpv.net вернул код $code" }
+  Write-Log ((T LogMpvSetupCode) -f $code)
+  if ($code -ne 0) { throw ((T ErrMpvSetupCode) -f $code) }
 }
 
 function Install-DotnetRuntime {
   param([string]$InstallerExe)
-  Write-Log "Установка .NET Runtime: $InstallerExe /install /quiet /norestart"
+  Write-Log ((T LogDotnetInstall) -f $InstallerExe)
   $p = [Diagnostics.Process]::Start($InstallerExe, '/install /quiet /norestart')
   try { $code = Invoke-ProcessWait $p } finally { $p.Dispose() }
-  Write-Log "dotnet runtime exit code: $code"
+  Write-Log ((T LogDotnetCode) -f $code)
   # dotnet installer: 0 = ok, 3010 = ok, нужен ребут (подавляем /norestart, считаем успехом)
-  if ($code -notin @(0, 3010)) { throw "Установщик .NET вернул код $code" }
+  if ($code -notin @(0, 3010)) { throw ((T ErrDotnetCode) -f $code) }
 }
 
 function Expand-ZipFileSafe {
@@ -830,7 +858,7 @@ function Expand-ZipFileSafe {
       if ([string]::IsNullOrWhiteSpace($entryPath)) { continue }
       $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entryPath))
       if (-not $targetPath.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Unsafe ZIP entry path detected: $($entry.FullName)"
+        throw ((T ErrZipSlip) -f $entry.FullName)
       }
       $isDir = $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or $entry.Name -eq ''
       if ($isDir) {
@@ -880,23 +908,23 @@ function Install-AnimePreset {
     Assert-FileHash -Path $zip -Expected $presetSource.Sha256
 
     New-Item -Path $tmp -ItemType Directory -Force | Out-Null
-    Write-Log "Распаковка $zip -> $tmp"
+    Write-Log ((T LogExtracting) -f $zip, $tmp)
     Expand-ZipFileSafe -ZipPath $zip -DestinationPath $tmp
 
     # Принимаем плоскую раскладку или один каталог-обёртку. Системные файлы macOS не копируем.
     $roots = @($tmp; Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -ExpandProperty FullName)
     $sources = @($roots | Where-Object { [IO.File]::Exists((Join-Path $_ 'mpv.conf')) })
-    if ($sources.Count -ne 1) { throw 'В архиве пресета должен быть один mpv.conf.' }
+    if ($sources.Count -ne 1) { throw (T ErrPresetOneConf) }
     $source = $sources[0]
     $layout = Read-AnimePreset $source
-    if ($layout.State -ne $Which) { throw "В архиве нет полного пресета Anime4K $Which." }
+    if ($layout.State -ne $Which) { throw ((T ErrPresetIncomplete) -f $Which) }
 
     # Кладём шейдеры до конфигов: конфиги начинают ссылаться на них только в конце.
     $files = @($layout.Shaders | ForEach-Object { Join-Path 'shaders' $_.Name }) + @('input.conf', 'mpv.conf')
-    Write-Log "Копирование проверенного пресета в $ConfigDir"
+    Write-Log ((T LogPresetCopying) -f $ConfigDir)
     Update-AnimePresetFiles -Source $source -Destination $ConfigDir -Files $files
     $Script:AnimePresetCache = $null
-    Write-Log "Пресет $Which установлен в $ConfigDir" 'OK'
+    Write-Log ((T LogPresetInstalled) -f $Which, $ConfigDir) 'OK'
   } finally {
     try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch {}
   }
@@ -920,7 +948,7 @@ function Update-AnimePresetFiles {
   try {
     foreach ($dir in @($Destination, $shDir)) {
       if ([IO.Directory]::Exists($dir) -and ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Папка назначения не должна быть ссылкой: $dir"
+        throw ((T ErrDestReparse) -f $dir)
       }
     }
     if (-not [IO.Directory]::Exists($Destination)) {
@@ -935,7 +963,7 @@ function Update-AnimePresetFiles {
       $name = [IO.Path]::GetFileName($relative)
       $target = Join-Path $Destination $relative
       if ([IO.Directory]::Exists($target) -or ([IO.File]::Exists($target) -and ([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint))) {
-        throw "Вместо обычного файла найден каталог или ссылка: $target"
+        throw ((T ErrTargetNotFile) -f $target)
       }
       $stage = Join-Path $work $name
       [IO.File]::Copy((Join-Path $Source $relative), $stage)
@@ -971,15 +999,15 @@ function Update-AnimePresetFiles {
         }
       } catch {
         $keepBackup = $true
-        Write-Log "Не удалось восстановить $($change.Target): $($_.Exception.Message)" 'ERROR'
+        Write-Log ((T LogRestoreFailed) -f $change.Target, $_.Exception.Message) 'ERROR'
       }
     }
-    if ($keepBackup) { throw "Не удалось полностью откатить установку: $($failure.Exception.Message). Резервные файлы: $backupDir" }
+    if ($keepBackup) { throw ((T ErrRollbackFailed) -f $failure.Exception.Message, $backupDir) }
     if ($shadersCreated) { try { [IO.Directory]::Delete($shDir) } catch {} }
     throw $failure
   } finally {
     if (-not $keepBackup -and [IO.Directory]::Exists($work)) {
-      try { [IO.Directory]::Delete($work, $true) } catch { Write-Log "Не удалось очистить временную папку $work" 'WARN' }
+      try { [IO.Directory]::Delete($work, $true) } catch { Write-Log ((T LogCleanupFailed) -f $work) 'WARN' }
     }
     if ($destCreated -and -not $committed) { try { [IO.Directory]::Delete($Destination) } catch {} }
     $mutex.ReleaseMutex()
@@ -2089,6 +2117,51 @@ $Script:T = @{
     S3          = '[3/3] Anime4K пресет {0}…'
     Sdone       = 'Готово: {0}'
     SneedAdmin  = 'Silent-режим с системной установкой требует запуска от администратора.'
+    # --- Локализованные ошибки и служебные сообщения ---
+    TadEmpty        = 'TargetAppData пуст, а %APPDATA% недоступен.'
+    TadQuotes       = 'Недопустимый TargetAppData: кавычки запрещены.'
+    TadControl      = 'Недопустимый TargetAppData: управляющие символы запрещены.'
+    TadExtended     = 'Недопустимый TargetAppData: extended-length пути запрещены.'
+    TadUnc          = 'Недопустимый TargetAppData: UNC-пути запрещены.'
+    TadRelative     = 'Недопустимый TargetAppData: путь должен быть абсолютным.'
+    TadLocalDrive   = 'Недопустимый TargetAppData: разрешены только локальные диски.'
+    TadNoAppData    = 'APPDATA недоступен — проверить TargetAppData невозможно.'
+    TadOtherUser    = 'Недопустимый TargetAppData: разрешён только %APPDATA% текущего пользователя.'
+    ErrDownloadTimeout = 'Превышен таймаут загрузки.'
+    ErrNeed64Bit    = 'Установщик требует 64-битную Windows.'
+    LogMpvNoAsset   = 'В последнем релизе mpv.net нет подходящего x64-установщика с SHA-256; используется закреплённый релиз.'
+    LogMpvApiFallback = 'GitHub API недоступен, используется закреплённый релиз: {0}'
+    LogDownloading  = 'Скачивание: {0} -> {1}'
+    ErrIncompleteDownload = 'Неполная загрузка: получено {0} из {1} байт.'
+    ErrEmptyDownload = 'Скачан пустой файл.'
+    LogDownloaded   = 'Скачано: {0}'
+    LogDownloadRetry = 'Ошибка скачивания (попытка {0} из {1}): {2}'
+    ErrProcessTimeout = 'Процесс превысил таймаут {0} с: {1}'
+    ErrInstallBusy  = 'Истекло время ожидания другой запущенной установки.'
+    ErrHashMismatch = 'Не совпал {0} скачанного файла: {1}'
+    LogHashVerified = 'Проверено {0}: {1}'
+    ErrSignatureInvalid = 'Недействительная Authenticode-подпись у файла {0}: {1}'
+    ErrSignerMissing = 'У файла {0} отсутствует сертификат подписи.'
+    ErrSignerUnexpected = 'Неожиданный издатель у файла {0}: {1} (ожидался: {2})'
+    LogSignatureVerified = 'Проверена подпись исполняемого файла: {0}'
+    LogMpvInstall   = 'Системная установка mpv.net: {0} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS'
+    LogMpvSetupCode = 'Код возврата установщика mpv.net: {0}'
+    ErrMpvSetupCode = 'Установщик mpv.net вернул код {0}'
+    LogDotnetInstall = 'Установка .NET Runtime: {0} /install /quiet /norestart'
+    LogDotnetCode   = 'Код возврата установщика .NET Runtime: {0}'
+    ErrDotnetCode   = 'Установщик .NET Runtime вернул код {0}'
+    ErrZipSlip      = 'Небезопасный путь внутри ZIP-архива: {0}'
+    LogExtracting   = 'Распаковка {0} -> {1}'
+    ErrPresetOneConf = 'В архиве пресета должен быть ровно один mpv.conf.'
+    ErrPresetIncomplete = 'В архиве нет полного пресета Anime4K {0}.'
+    LogPresetCopying = 'Копирование проверенного пресета в {0}'
+    LogPresetInstalled = 'Пресет {0} установлен в {1}'
+    ErrDestReparse  = 'Папка назначения не должна быть ссылкой: {0}'
+    ErrTargetNotFile = 'Вместо обычного файла найден каталог или ссылка: {0}'
+    LogRestoreFailed = 'Не удалось восстановить {0}: {1}'
+    ErrRollbackFailed = 'Не удалось полностью откатить установку: {0}. Резервные файлы: {1}'
+    LogCleanupFailed = 'Не удалось очистить временную папку {0}'
+    RestartSta      = 'Перезапуск в STA-режиме для WPF…'
   }
   EN = @{
     WinTitle    = 'mpv.net + Anime4K — Installer'
@@ -2191,12 +2264,62 @@ $Script:T = @{
     S3          = '[3/3] Anime4K preset {0}…'
     Sdone       = 'Done: {0}'
     SneedAdmin  = 'Silent mode with system-wide install requires running as administrator.'
+    # --- Localized errors and service messages ---
+    TadEmpty        = 'TargetAppData is empty and %APPDATA% is unavailable.'
+    TadQuotes       = 'Invalid TargetAppData: quotes are not allowed.'
+    TadControl      = 'Invalid TargetAppData: control characters are not allowed.'
+    TadExtended     = 'Invalid TargetAppData: extended-length paths are not allowed.'
+    TadUnc          = 'Invalid TargetAppData: UNC paths are not allowed.'
+    TadRelative     = 'Invalid TargetAppData: path must be absolute.'
+    TadLocalDrive   = 'Invalid TargetAppData: only local drive paths are allowed.'
+    TadNoAppData    = 'APPDATA is unavailable; cannot validate TargetAppData.'
+    TadOtherUser    = 'Invalid TargetAppData: only the current user APPDATA path is allowed.'
+    ErrDownloadTimeout = 'Download timed out.'
+    ErrNeed64Bit    = 'The installer requires 64-bit Windows.'
+    LogMpvNoAsset   = 'The latest mpv.net release has no suitable x64 setup with SHA-256; using the pinned release.'
+    LogMpvApiFallback = 'GitHub API is unavailable; using the pinned release: {0}'
+    LogDownloading  = 'Downloading: {0} -> {1}'
+    ErrIncompleteDownload = 'Incomplete download: received {0} of {1} bytes.'
+    ErrEmptyDownload = 'The downloaded file is empty.'
+    LogDownloaded   = 'Downloaded: {0}'
+    LogDownloadRetry = 'Download failed (attempt {0} of {1}): {2}'
+    ErrProcessTimeout = 'Process timed out after {0}s: {1}'
+    ErrInstallBusy  = 'Timed out waiting for another running installation.'
+    ErrHashMismatch = '{0} mismatch for the downloaded file: {1}'
+    LogHashVerified = 'Verified {0}: {1}'
+    ErrSignatureInvalid = 'Invalid Authenticode signature for {0}: {1}'
+    ErrSignerMissing = 'Missing signer certificate for {0}.'
+    ErrSignerUnexpected = 'Unexpected signer for {0}: {1} (expected: {2})'
+    LogSignatureVerified = 'Verified executable signature: {0}'
+    LogMpvInstall   = 'Installing mpv.net system-wide: {0} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS'
+    LogMpvSetupCode = 'mpv.net setup exit code: {0}'
+    ErrMpvSetupCode = 'mpv.net installer returned code {0}'
+    LogDotnetInstall = 'Installing .NET Runtime: {0} /install /quiet /norestart'
+    LogDotnetCode   = '.NET Runtime installer exit code: {0}'
+    ErrDotnetCode   = '.NET Runtime installer returned code {0}'
+    ErrZipSlip      = 'Unsafe path inside the ZIP archive: {0}'
+    LogExtracting   = 'Extracting {0} -> {1}'
+    ErrPresetOneConf = 'The preset archive must contain exactly one mpv.conf.'
+    ErrPresetIncomplete = 'The archive does not contain the full Anime4K {0} preset.'
+    LogPresetCopying = 'Copying the verified preset to {0}'
+    LogPresetInstalled = 'Preset {0} installed to {1}'
+    ErrDestReparse  = 'The destination folder must not be a link: {0}'
+    ErrTargetNotFile = 'A directory or link was found instead of a regular file: {0}'
+    LogRestoreFailed = 'Failed to restore {0}: {1}'
+    ErrRollbackFailed = 'Could not fully roll back the installation: {0}. Backup files: {1}'
+    LogCleanupFailed = 'Failed to clean up the temporary folder {0}'
+    RestartSta      = 'Restarting in STA mode for WPF…'
   }
 }
 
 function T {
   param([Parameter(Mandatory)][string]$Key)
   $Script:T[$Script:Lang][$Key]
+}
+
+# Валидация TargetAppData после таблицы T, чтобы ошибки были локализованы.
+if (-not $Elevated) {
+  $Script:TargetAppData = Resolve-SafeTargetAppData -Path $TargetAppData
 }
 
 function Set-Language {
@@ -3393,7 +3516,7 @@ if ($Silent) {
 
 # WPF требует STA
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
-  Write-Host 'Перезапуск в STA-режиме для WPF…'
+  Write-Host (T RestartSta)
   $p = Start-InstallerProcess -Preset $Preset
   $p.Dispose()
   return
