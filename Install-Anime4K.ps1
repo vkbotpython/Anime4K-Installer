@@ -83,6 +83,10 @@ function Resolve-SafeTargetAppData {
 # TargetAppData проверяется позже, после таблицы локализации T (см. ниже):
 # сообщения об ошибке должны быть на текущем языке.
 $Script:TargetAppData = $null
+# Цепочки Mode A из архивов Tama47 держим рядом с Url/Sha256: при обновлении
+# закреплённого пресета нельзя забыть обновить и их (см. Read-AnimePreset).
+$animeShaderPrefix = '~~/shaders/Anime4K_'
+$animeSharedChain = "${animeShaderPrefix}AutoDownscalePre_x2.glsl;${animeShaderPrefix}AutoDownscalePre_x4.glsl"
 $Script:Cfg = @{
   MpvPinnedVersion = 'v7.1.2.0'
   MpvPinnedUrl     = 'https://github.com/mpvnet-player/mpv.net/releases/download/v7.1.2.0/mpv.net-v7.1.2.0-setup-x64.exe'
@@ -95,10 +99,12 @@ $Script:Cfg = @{
     Low = @{
       Url = 'https://github.com/Tama47/Anime4K/releases/download/v4.0.1/GLSL_Windows_Low-end.zip'
       Sha256 = 'A38A4E7CC80BFB76F54445BC52C044DE550E8A9BF7EDC01494342BA98DDC2DFD'
+      DefaultChain = "${animeShaderPrefix}Clamp_Highlights.glsl;${animeShaderPrefix}Restore_CNN_M.glsl;${animeShaderPrefix}Upscale_CNN_x2_M.glsl;${animeSharedChain};${animeShaderPrefix}Upscale_CNN_x2_S.glsl"
     }
     High = @{
       Url = 'https://github.com/Tama47/Anime4K/releases/download/v4.0.1/GLSL_Windows_High-end.zip'
       Sha256 = 'F7DC0B1FC6F1F6865EF34EC793D2D7E934BF3FB48C36D5D7A9F88F718D896A6B'
+      DefaultChain = "${animeShaderPrefix}Clamp_Highlights.glsl;${animeShaderPrefix}Restore_CNN_VL.glsl;${animeShaderPrefix}Upscale_CNN_x2_VL.glsl;${animeSharedChain};${animeShaderPrefix}Upscale_CNN_x2_M.glsl"
     }
   }
   # «О программе»: соцсети автора и донат — как в README проекта
@@ -136,6 +142,12 @@ $Script:AboutCopyTimer = $null
 $Script:RecheckTimer = $null
 $Script:RecheckText = $null
 $Script:BtnRecheck = $null
+$Script:BtnCancel = $null
+# Отмена текущей установки (кнопка «Отменить») и признак «нужен ребут» после .NET
+$Script:InstallCts = $null
+$Script:RebootRequired = $false
+# Защита от рекурсии в глобальном обработчике исключений WPF
+$Script:HandlingUnhandledException = $false
 # Иконка приложения: DrawingImage собирается один раз и раздаётся всем окнам
 $Script:AppIcon = $null
 # Кэши детекта: не сканируем реестр/диск заново при каждой смене языка
@@ -223,6 +235,19 @@ function Wait-UiSlice {
   }
 }
 
+function Get-InstallToken {
+  if ($Script:InstallCts) { return $Script:InstallCts.Token }
+  return [Threading.CancellationToken]::None
+}
+
+function Assert-NotCanceled {
+  # Бросает OperationCanceledException, если пользователь нажал «Отменить».
+  # Вне GUI (silent, служебный процесс) CTS нет и проверка ничего не делает.
+  if ($Script:InstallCts -and $Script:InstallCts.IsCancellationRequested) {
+    throw [OperationCanceledException]::new((T CanceledStatus))
+  }
+}
+
 function Wait-UiTask {
   # Ждёт .NET Task, не блокируя WPF: пока задача не готова, крутим DispatcherFrame.
   param(
@@ -238,6 +263,7 @@ function Wait-UiTask {
   }
   if ($Script:Window -and [Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA') {
     while (-not $Task.IsCompleted) {
+      Assert-NotCanceled
       if ($Script:UiPumpFrame) { Start-Sleep -Milliseconds 15 }
       else { Invoke-UiPump -Ms 30 }
     }
@@ -388,14 +414,24 @@ function Get-MpvNetStatus {
         $dn -and $dn.Value -like 'mpv.net*'
       }
       foreach ($a in $apps) {
+        # Запись Uninstall могла остаться после удаления: верим ей только если
+        # реально нашли mpvnet.exe (InstallLocation, иначе DisplayIcon).
+        $candidate = $null
+        $loc = $a.PSObject.Properties['InstallLocation']
+        if ($loc -and $loc.Value) { $candidate = Join-Path ([string]$loc.Value) 'mpvnet.exe' }
+        if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+          $icon = $a.PSObject.Properties['DisplayIcon']
+          if ($icon -and $icon.Value) {
+            $iconPath = (([string]$icon.Value) -replace ',\s*-?\d+$', '').Trim().Trim('"')
+            if ([IO.Path]::GetExtension($iconPath) -ieq '.exe') { $candidate = $iconPath }
+          }
+        }
+        if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
         $res.Installed = $true
+        $res.Exe = $candidate
         $ver = $a.PSObject.Properties['DisplayVersion']
         if ($ver -and $ver.Value) { $res.Version = [string]$ver.Value }
-        $loc = $a.PSObject.Properties['InstallLocation']
-        if ($loc -and $loc.Value) {
-          $e = Join-Path ([string]$loc.Value) 'mpvnet.exe'
-          if (Test-Path -LiteralPath $e -PathType Leaf) { $res.Exe = $e; break }
-        }
+        break
       }
     } catch {}
     if ($res.Exe) { break }
@@ -592,13 +628,11 @@ function Read-AnimePreset {
       if ($path -notmatch '\A~~/shaders/(Anime4K_[a-z0-9_]+\.glsl)\z' -or -not $available.ContainsKey($Matches[1])) { return $res }
     }
   }
-  # Mode A одинаков в mpv.conf и Ctrl+1; отличительные шейдеры берём из цепочки.
-  $prefix = '~~/shaders/Anime4K_'
-  $shared = "${prefix}AutoDownscalePre_x2.glsl;${prefix}AutoDownscalePre_x4.glsl"
-  $low = "${prefix}Clamp_Highlights.glsl;${prefix}Restore_CNN_M.glsl;${prefix}Upscale_CNN_x2_M.glsl;${shared};${prefix}Upscale_CNN_x2_S.glsl"
-  $high = "${prefix}Clamp_Highlights.glsl;${prefix}Restore_CNN_VL.glsl;${prefix}Upscale_CNN_x2_VL.glsl;${shared};${prefix}Upscale_CNN_x2_M.glsl"
-  if ($defaultChain -eq $low) { $res.State = 'Low' }
-  if ($defaultChain -eq $high) { $res.State = 'High' }
+  # Mode A одинаков в mpv.conf и Ctrl+1; ожидаемые цепочки лежат в Cfg рядом
+  # с Url/Sha256 закреплённого архива.
+  foreach ($presetName in 'Low', 'High') {
+    if ($defaultChain -eq $Script:Cfg.AnimePresets[$presetName].DefaultChain) { $res.State = $presetName }
+  }
   return $res
 }
 
@@ -647,8 +681,13 @@ function Invoke-DownloadFile {
 
   $attempts = 3
   for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+    Assert-NotCanceled
     $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
     $deadline = [Threading.Tasks.Task]::Delay(-1, $timeout.Token)
+    # Отмена пользователем рвёт сетевые операции через связанный токен
+    $installToken = Get-InstallToken
+    $linked = if ($installToken.CanBeCanceled) { [Threading.CancellationTokenSource]::CreateLinkedTokenSource($timeout.Token, $installToken) } else { $null }
+    $readToken = if ($linked) { $linked.Token } else { $timeout.Token }
     $client = $null
     $request = $null
     $resp = $null
@@ -662,7 +701,7 @@ function Invoke-DownloadFile {
         $client = New-Object System.Net.Http.HttpClient
         $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
         $client.DefaultRequestHeaders.UserAgent.ParseAdd('Anime4K-Installer')
-        $respTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $timeout.Token)
+        $respTask = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $readToken)
         $resp = Wait-UiTask -Task $respTask -Deadline $deadline
         [void]$resp.EnsureSuccessStatusCode()
         $total = [long]$resp.Content.Headers.ContentLength
@@ -685,7 +724,7 @@ function Invoke-DownloadFile {
       $uiSw = [Diagnostics.Stopwatch]::StartNew()
 
       while ($true) {
-        $readTask = $stream.ReadAsync($buf, 0, $buf.Length, $timeout.Token)
+        $readTask = $stream.ReadAsync($buf, 0, $buf.Length, $readToken)
         $n = Wait-UiTask -Task $readTask -Deadline $deadline
         if ($n -le 0) { break }
         $fs.Write($buf, 0, $n)
@@ -725,10 +764,12 @@ function Invoke-DownloadFile {
       if ($stream) { try { $stream.Dispose() } catch {} }
       if ($resp) { try { $resp.Dispose() } catch {} }
       if ($client) { try { $client.Dispose() } catch {} }
+      if ($linked) { try { $linked.Dispose() } catch {} }
       $timeout.Dispose()
       if ($Bar) { $Bar.IsIndeterminate = $false }
     }
     if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force }
+    Assert-NotCanceled
     if ($attempt -ge $attempts) { throw $failure }
     Write-Log ((T LogDownloadRetry) -f $attempt, $attempts, $failure.Exception.Message) 'WARN'
     Wait-UiSlice -Milliseconds (500 * $attempt)
@@ -757,6 +798,7 @@ function Enter-InstallMutex {
     do {
       try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
       if ($acquired) { return $mutex }
+      Assert-NotCanceled
       Wait-UiSlice -Milliseconds 100
     } while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec)
     throw (T ErrInstallBusy)
@@ -839,6 +881,7 @@ function Install-DotnetRuntime {
   Write-Log ((T LogDotnetCode) -f $code)
   # dotnet installer: 0 = ok, 3010 = ok, нужен ребут (подавляем /norestart, считаем успехом)
   if ($code -notin @(0, 3010)) { throw ((T ErrDotnetCode) -f $code) }
+  return $code
 }
 
 function Expand-ZipFileSafe {
@@ -899,6 +942,7 @@ function Install-AnimePreset {
     [int]$BarMax = 100
   )
   Assert-MpvNetNotRunning
+  Assert-NotCanceled
   $presetSource = $Script:Cfg.AnimePresets[$Which]
   $work = New-TempDir
   $zip = Join-Path $work ("Anime4K_$Which.zip")
@@ -922,6 +966,8 @@ function Install-AnimePreset {
     # Кладём шейдеры до конфигов: конфиги начинают ссылаться на них только в конце.
     $files = @($layout.Shaders | ForEach-Object { Join-Path 'shaders' $_.Name }) + @('input.conf', 'mpv.conf')
     Write-Log ((T LogPresetCopying) -f $ConfigDir)
+    # До начала транзакции: после неё отмена уже не прерывает замену файлов
+    Assert-NotCanceled
     Update-AnimePresetFiles -Source $source -Destination $ConfigDir -Files $files
     $Script:AnimePresetCache = $null
     Write-Log ((T LogPresetInstalled) -f $Which, $ConfigDir) 'OK'
@@ -1002,14 +1048,19 @@ function Update-AnimePresetFiles {
         Write-Log ((T LogRestoreFailed) -f $change.Target, $_.Exception.Message) 'ERROR'
       }
     }
-    if ($keepBackup) { throw ((T ErrRollbackFailed) -f $failure.Exception.Message, $backupDir) }
+    if ($keepBackup) {
+      $hasBackup = $false
+      try { $hasBackup = [IO.Directory]::Exists($backupDir) -and ([IO.Directory]::GetFiles($backupDir).Length -gt 0) } catch {}
+      if ($hasBackup) { throw ((T ErrRollbackFailed) -f $failure.Exception.Message, $backupDir) }
+      throw ((T ErrRollbackFailedNoBackup) -f $failure.Exception.Message)
+    }
     if ($shadersCreated) { try { [IO.Directory]::Delete($shDir) } catch {} }
     throw $failure
   } finally {
     if (-not $keepBackup -and [IO.Directory]::Exists($work)) {
       try { [IO.Directory]::Delete($work, $true) } catch { Write-Log ((T LogCleanupFailed) -f $work) 'WARN' }
     }
-    if ($destCreated -and -not $committed) { try { [IO.Directory]::Delete($Destination) } catch {} }
+    if ($destCreated -and -not $committed -and -not $keepBackup) { try { [IO.Directory]::Delete($Destination) } catch {} }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
   }
@@ -1637,7 +1688,15 @@ $Script:MainXaml = @'
         </Grid>
       </Border>
       <ProgressBar x:Name="progressBar" Style="{StaticResource FluentProgress}" Margin="0,0,0,6" Minimum="0" Maximum="100" Value="0"/>
-      <TextBlock x:Name="txtStatus" Style="{StaticResource Muted}" Text="Готов. Выберите пресет и нажмите кнопку установки."/>
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock x:Name="txtStatus" Style="{StaticResource Muted}" Text="Готов. Выберите пресет и нажмите кнопку установки." VerticalAlignment="Center"/>
+        <Button x:Name="btnCancel" Grid.Column="1" Content="Отменить" Margin="12,0,0,0"
+                Padding="12,4" MinHeight="28" Visibility="Collapsed" VerticalAlignment="Center"/>
+      </Grid>
       <Expander x:Name="expLog" Style="{StaticResource LogExpander}" Header="Логи" IsExpanded="False">
         <RichTextBox x:Name="txtLog" Height="124" Style="{StaticResource LogConsole}">
           <FlowDocument PagePadding="0" LineHeight="18"/>
@@ -2162,6 +2221,13 @@ $Script:T = @{
     ErrRollbackFailed = 'Не удалось полностью откатить установку: {0}. Резервные файлы: {1}'
     LogCleanupFailed = 'Не удалось очистить временную папку {0}'
     RestartSta      = 'Перезапуск в STA-режиме для WPF…'
+    BtnCancel       = 'Отменить'
+    CancelRequested = 'Отмена запрошена — прерву после текущего шага…'
+    CanceledStatus  = 'Установка отменена.'
+    LogInstallCanceled = '--- Установка отменена ---'
+    LogRebootRequired = 'Установка .NET вернула 3010: требуется перезагрузка. Продолжаю установку пресета.'
+    RebootHint      = 'Для .NET Desktop Runtime может потребоваться перезагрузка Windows.'
+    ErrRollbackFailedNoBackup = 'Не удалось полностью откатить установку: {0}.'
   }
   EN = @{
     WinTitle    = 'mpv.net + Anime4K — Installer'
@@ -2309,6 +2375,13 @@ $Script:T = @{
     ErrRollbackFailed = 'Could not fully roll back the installation: {0}. Backup files: {1}'
     LogCleanupFailed = 'Failed to clean up the temporary folder {0}'
     RestartSta      = 'Restarting in STA mode for WPF…'
+    BtnCancel       = 'Cancel'
+    CancelRequested = 'Cancellation requested — it will stop after the current step…'
+    CanceledStatus  = 'Installation canceled.'
+    LogInstallCanceled = '--- Installation canceled ---'
+    LogRebootRequired = '.NET installation returned 3010: a reboot is required. Continuing with the preset installation.'
+    RebootHint      = 'Windows may need to be restarted for the .NET Desktop Runtime.'
+    ErrRollbackFailedNoBackup = 'Could not fully roll back the installation: {0}.'
   }
 }
 
@@ -2329,6 +2402,7 @@ function Set-Language {
   $w.Title = T WinTitle
   $w.FindName('txtSubtitle').Text    = T Subtitle
   $w.FindName('btnRecheck').Content  = T Recheck
+  $w.FindName('btnCancel').Content   = T BtnCancel
   # Если в этот момент активен тост «✓ Обновлено», останавливаем его — иначе таймер
   # вернёт старую подпись на прежнем языке и затрёт свежий перевод кнопки.
   if ($Script:RecheckTimer) { try { $Script:RecheckTimer.Stop() } catch {} }
@@ -3328,6 +3402,7 @@ function Install-SystemComponents {
   $mutex = Enter-InstallMutex 'Global\Anime4K-SystemComponents' -TimeoutSec 7200
   $work = $null
   try {
+    Assert-NotCanceled
     if ($MpvNet -and -not (Get-MpvNetStatus -SystemOnly).Installed) {
       if ($Silent) { Write-Host (T S1) }
       $work = New-TempDir
@@ -3339,7 +3414,9 @@ function Install-SystemComponents {
       Assert-TrustedExecutable -Path $setup -Publisher @('Frank Skare', 'stax76', 'Open Source Developer, Frank Skare')
       if ($Script:LblStatus) { $Script:LblStatus.Text = T StInstMpv }
       if ($Script:Bar) { $Script:Bar.IsIndeterminate = $true }
+      Assert-NotCanceled
       Install-MpvNetSetup -SetupExe $setup
+      Assert-NotCanceled
       if (-not (Get-MpvNetStatus -SystemOnly).Installed) { throw (T MpvPostInstallMissing) }
     }
     if ($Dotnet -and -not (Get-DotnetStatus -SystemOnly).Installed) {
@@ -3352,8 +3429,17 @@ function Install-SystemComponents {
       Assert-TrustedExecutable -Path $installer -Publisher 'Microsoft Corporation'
       if ($Script:LblStatus) { $Script:LblStatus.Text = T StInstNet }
       if ($Script:Bar) { $Script:Bar.IsIndeterminate = $true }
-      Install-DotnetRuntime -InstallerExe $installer
-      if (-not (Get-DotnetStatus -SystemOnly).Installed) { throw (T NetPostInstallMissing) }
+      $dotnetExit = Install-DotnetRuntime -InstallerExe $installer
+      Assert-NotCanceled
+      if (-not (Get-DotnetStatus -SystemOnly).Installed) {
+        # 3010 = установка успешна, но файлы могут стать доступны только после ребута
+        if ($dotnetExit -eq 3010) {
+          $Script:RebootRequired = $true
+          Write-Log (T LogRebootRequired) 'WARN'
+        } else {
+          throw (T NetPostInstallMissing)
+        }
+      }
     }
   } finally {
     if ($work) { try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch {} }
@@ -3370,6 +3456,12 @@ function Start-FullInstall {
   if ($Script:InstallRunning) { return }
   $which = if ($Script:RbLow.IsChecked) { 'Low' } else { 'High' }
   $Script:InstallRunning = $true
+  $Script:RebootRequired = $false
+  $Script:InstallCts = [Threading.CancellationTokenSource]::new()
+  if ($Script:BtnCancel) {
+    $Script:BtnCancel.Visibility = 'Visible'
+    $Script:BtnCancel.IsEnabled = $true
+  }
   $Script:BtnInstall.IsEnabled = $false
   if ($Script:BtnRecheck) { $Script:BtnRecheck.IsEnabled = $false }
   # Пресет фиксируется в $which до старта — переключать его во время установки
@@ -3425,12 +3517,17 @@ function Start-FullInstall {
           $Script:MpvStatusCache = $null
           $Script:DotnetStatusCache = $null
         }
-        if ($code -ne 0) { throw ((T AdminFailed) -f $code) }
+        Assert-NotCanceled
+        if ($code -eq 3010) { $Script:RebootRequired = $true }
+        elseif ($code -ne 0) { throw ((T AdminFailed) -f $code) }
       }
       $mpv = Get-MpvNetStatus -Force
       $dn = Get-DotnetStatus -Force
       if (-not $mpv.Installed) { throw (T MpvPostInstallMissing) }
-      if (-not $dn.Installed) { throw (T NetPostInstallMissing) }
+      if (-not $dn.Installed) {
+        if ($Script:RebootRequired) { Write-Log (T LogRebootRequired) 'WARN' }
+        else { throw (T NetPostInstallMissing) }
+      }
     }
 
     $prev = Get-AnimePresetStatus -Force
@@ -3445,9 +3542,15 @@ function Start-FullInstall {
     try { $Script:Bar.Foreground = $Script:Window.FindResource('B_Success') } catch {}
     $Script:LblStatus.Text = $(T StDone) -f $which, $dir
     Write-Log $(T DoneLog)
+    $doneHint = T DoneHint
+    if ($Script:RebootRequired) { $doneHint += "`n" + (T RebootHint) }
     [void](Show-StyledDialog -Title (T DoneTitle) -Heading (T DoneHead) -Kind Success `
-      -Message ((T DoneMsg) -f $which) -Path $dir -Hint (T DoneHint) `
+      -Message ((T DoneMsg) -f $which) -Path $dir -Hint $doneHint `
       -PrimaryText (T DlgOk))
+  } catch [System.OperationCanceledException] {
+    Write-Log (T LogInstallCanceled) 'WARN'
+    $Script:LblStatus.Text = T CanceledStatus
+    $Script:Bar.IsIndeterminate = $false
   } catch {
     $msg = $_.Exception.Message
     Write-Log $msg 'ERROR'
@@ -3460,6 +3563,14 @@ function Start-FullInstall {
       -PrimaryText (T DlgOk))
   } finally {
     $Script:InstallRunning = $false
+    if ($Script:InstallCts) {
+      try { $Script:InstallCts.Dispose() } catch {}
+      $Script:InstallCts = $null
+    }
+    if ($Script:BtnCancel) {
+      $Script:BtnCancel.Visibility = 'Collapsed'
+      $Script:BtnCancel.IsEnabled = $true
+    }
     $Script:Bar.IsIndeterminate = $false
     $Script:RbLow.IsEnabled  = $true
     $Script:RbHigh.IsEnabled = $true
@@ -3482,7 +3593,10 @@ function Start-SilentInstall {
     $mpv = Get-MpvNetStatus -Force
     $dn = Get-DotnetStatus -Force
     if (-not $mpv.Installed) { throw (T MpvPostInstallMissing) }
-    if (-not $dn.Installed) { throw (T NetPostInstallMissing) }
+    if (-not $dn.Installed) {
+      if ($Script:RebootRequired) { Write-Host (T LogRebootRequired) }
+      else { throw (T NetPostInstallMissing) }
+    }
   }
   $dir = Get-MpvNetConfigDir $mpv
   Assert-MpvNetNotRunning
@@ -3495,6 +3609,7 @@ function Start-SilentInstall {
 if ($Elevated) {
   try {
     Install-SystemComponents -MpvNet:($SystemComponents -ne 'Dotnet') -Dotnet:($SystemComponents -ne 'MpvNet')
+    if ($Script:RebootRequired) { exit 3010 }
     exit 0
   } catch {
     Write-Log $_.Exception.Message 'ERROR'
@@ -3549,6 +3664,7 @@ $Script:RbLow     = $Script:Window.FindName('rbLow')
 $Script:RbHigh    = $Script:Window.FindName('rbHigh')
 $Script:BtnInstall = $Script:Window.FindName('btnInstall')
 $Script:BtnRecheck = $Script:Window.FindName('btnRecheck')
+$Script:BtnCancel  = $Script:Window.FindName('btnCancel')
 $Script:TxtInstallBtn   = $Script:Window.FindName('txtInstallBtn')
 $Script:TxtInstallTitle = $Script:Window.FindName('txtInstallTitle')
 $Script:TxtInstallHint  = $Script:Window.FindName('txtInstallHint')
@@ -3576,6 +3692,14 @@ $Script:Window.FindName('btnLangEn').Add_Checked({
   if ($Script:Lang -ne 'EN') { Set-Language 'EN' }
 })
 $Script:BtnInstall.Add_Click({ Start-FullInstall })
+$Script:BtnCancel.Add_Click({
+  if (-not $Script:InstallRunning -or -not $Script:InstallCts) { return }
+  if ($Script:InstallCts.IsCancellationRequested) { return }
+  try { $Script:InstallCts.Cancel() } catch {}
+  $Script:BtnCancel.IsEnabled = $false
+  $Script:LblStatus.Text = T CancelRequested
+  Write-Log (T CancelRequested) 'WARN'
+})
 $Script:Window.FindName('btnAdvanced').Add_Click({ Show-AdvancedWindow })
 $Script:Window.FindName('btnAbout').Add_Click({ Show-AboutWindow })
 $Script:Window.FindName('btnOpenConfig').Add_Click({
@@ -3601,6 +3725,26 @@ $Script:Window.Add_SourceInitialized({ [void](Enable-FluentChrome $Script:Window
 # уничтоженными контролами.
 $Script:Window.Add_Closing({
   if ($Script:InstallRunning) { $args[1].Cancel = $true }
+})
+# Последний рубеж: исключение в обработчике WPF не должно молча убивать установщик.
+$Script:Window.Dispatcher.Add_UnhandledException({
+  $e = $args[1]
+  if ($e) { $e.Handled = $true }
+  $ex = if ($e) { $e.Exception } else { $null }
+  $msg = if ($ex) { $ex.Message } else { [string]$args[0] }
+  try { Write-Log $msg 'ERROR' } catch {}
+  if ($ex -and $ex.StackTrace) { try { Write-Log $ex.StackTrace 'ERROR' } catch {} }
+  if ($Script:HandlingUnhandledException) { return }
+  $Script:HandlingUnhandledException = $true
+  try {
+    [void](Show-StyledDialog -Title (T ErrTitle) -Heading (T ErrTitle) -Kind Error `
+      -Message ((T ErrMsg) -f $msg) -PathLabel (T ErrLogLabel) -Path $Script:Cfg.LogFile `
+      -PrimaryText (T DlgOk))
+  } catch {
+    try { Write-Log $_.Exception.Message 'ERROR' } catch {}
+  } finally {
+    $Script:HandlingUnhandledException = $false
+  }
 })
 try {
   [void]$Script:Window.ShowDialog()
